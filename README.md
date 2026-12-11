@@ -39,6 +39,7 @@ npm run build   # 輸出 dist/threads-themes-v<版本>.zip、dist/threads-themes
 3. Commit 訊息使用 [Conventional Commits](https://www.conventionalcommits.org/)，例如 `feat: …`、`fix: …`、`chore(release): v1.2.0`。
 4. **版本號只能用 `npm run bump:*` 改**，不要手動改 `manifest.json` 或 `package.json` 的 version，也不要自己建立 tag 或 release，這些都交給 Release workflow。Chrome 的版本號只接受 1 到 4 段數字，不能用 `-beta` 這類後綴。
 5. **不新增 npm 相依套件。** `scripts/` 只用 Node 內建模組；真的需要套件時，先在 PR 裡說明理由。
+6. **PR 確認沒問題後，再請維護者 review。** 本機檢查通過、Chrome 手動測過（見下方的手動測試清單）、CI 也通過之後，在 PR 留言 `@letaidowaht` 說明可以 review 了；有權限的話，也可以直接在 PR 右側的 **Reviewers** 指定。還在修改中的 PR 請先開成 Draft。
 
 ### 隱私
 
@@ -60,7 +61,7 @@ npm run build   # 輸出 dist/threads-themes-v<版本>.zip、dist/threads-themes
 - **渲染**：列表、資料夾這類會頻繁更新的區塊，用 `setHtml()`（內容沒變就跳過）或 `patchKeyedChildren()`（逐列更新），不要直接整塊重寫 `innerHTML`。每一列都要有穩定的 key（例如 `p:<postId>`）。
 - **安全**：從 Threads 抓到的文字，插入 HTML 之前一律先經過 `escapeHtml()`。
 - **主題**：Gmail 的樣式只寫在 `theme-gmail.css`，而且要用 `html.to-theme-gmail` 限定範圍。只屬於某個主題的元素，用 `.to-gm-only` 或 `.to-ol-only` 標記。
-- **Parser**：Threads 的 class 名稱常常變，請改用結構特徵判斷，例如 `[data-pressable-container]` 和 `/@user/post/ID` 連結。動態牆上的貼文一定有 `postHref`；右側欄（趨勢、追蹤建議）不能混進貼文列表。
+- **Parser**：Threads 的 class 名稱常常變，請改用結構特徵判斷，例如 `[data-pressable-container]` 和 `/@user/post/ID` 連結。動態牆上的貼文一定有 `postHref`；右側欄（趨勢、追蹤建議）不能混進貼文列表。首頁開了多個欄位（例如「為你推薦」＋「已儲存」）時，每欄在自己的捲動容器裡捲動，視窗本身不會捲動：只能抓主欄位的貼文，載入更多也要捲主欄位（見 `getMainFeedColumn()`）。內文只取到動作列（讚 / 留言 / 轉發 / 分享）為止，動作列和之後的內容（數字、排序、回覆框）一律略過（見 `findActionBar()`）；新增雜訊過濾時優先用結構判斷，不要再加文字比對。
 - **新增設定**時，要同時更新三份 `DEFAULT_SETTINGS`（`background.js`、`content.js`、`popup/popup.js`）和 popup 的 UI。如果 `boot.js` 需要用到這個設定，也要寫進 `syncBootCache()`。
 - 新增檔案時，記得加進 `manifest.json`（`npm run check` 會檢查參照的檔案是否存在）。
 - UI 文字使用繁體中文。

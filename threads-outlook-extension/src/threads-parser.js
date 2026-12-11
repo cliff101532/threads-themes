@@ -10,6 +10,7 @@
   const liveNodeMap = new Map();
   const expandRepliesBtnMap = new Map();
   const dmConvNodeMap = new Map();
+  const videoNodeMap = new Map();
 
   function hashColor(str) {
     let h = 0;
@@ -150,7 +151,31 @@
     return minArea > 0 && overlapArea / minArea > 0.65;
   }
 
-  function extractMedia(container, authorAvatarSrc) {
+  // Overlays drawn on a video (e.g. an Instagram watermark) sit in ancestors of
+  // the <video> that have the same size as it, often 10+ levels up.
+  function getVideoBox(video, container) {
+    const vRect = video.getBoundingClientRect();
+    let box = video.parentElement || video;
+    if (vRect.width < 20 || vRect.height < 20) return box;
+    for (let cur = video.parentElement; cur && cur !== container; cur = cur.parentElement) {
+      const r = cur.getBoundingClientRect();
+      if (Math.abs(r.width - vRect.width) > 4 || Math.abs(r.height - vRect.height) > 4) break;
+      box = cur;
+    }
+    return box;
+  }
+
+  function getVideoOverlayTexts(container) {
+    const texts = new Set();
+    for (const v of container.querySelectorAll('video')) {
+      if (!isOwnedBy(v, container)) continue;
+      const box = getVideoBox(v, container);
+      (box.innerText || '').split('\n').map((t) => t.trim()).filter(Boolean).forEach((t) => texts.add(t));
+    }
+    return texts;
+  }
+
+  function extractMedia(container, authorAvatarSrc, postId, isNested) {
     const videos = [];
     const images = [];
     const seenSrc = new Set();
@@ -160,10 +185,13 @@
     const videoEls = Array.from(container.querySelectorAll('video'))
       .filter((v) => isOwnedBy(v, container));
 
-    for (const v of videoEls) {
-      const src = v.currentSrc || v.src || v.querySelector('source')?.src || '';
+    for (let idx = 0; idx < videoEls.length; idx++) {
+      const v = videoEls[idx];
+      const rawSrc = v.currentSrc || v.src || v.querySelector('source')?.src || '';
+      const isBlob = /^blob:/i.test(rawSrc);
       const vRect = v.getBoundingClientRect();
-      if (vRect.width > 20 && vRect.height > 20) videoRects.push(vRect);
+      const hasBox = vRect.width > 20 && vRect.height > 20;
+      if (hasBox) videoRects.push(vRect);
 
       let poster = v.poster || '';
       const wrapper = v.closest('[role="button"]') || v.parentElement?.parentElement || v.parentElement;
@@ -175,8 +203,29 @@
           }
         });
       }
-      if (src || poster) {
-        videos.push({ src, poster });
+
+      // Threads streams videos via MSE (MediaSource) behind blob: URLs.
+      // Copying a blob: URL onto a new <video> element always fails (revoked or
+      // already attached to Threads' own <video>), producing failed blob: requests
+      // with "Provisional headers are shown". Keep a reference to the live <video>
+      // and mirror its frames via captureStream() instead.
+      const playableSrc = isBlob ? '' : rawSrc;
+      const isLiveStream = isBlob || !playableSrc;
+      const videoKey = `${isNested ? 'q:' : ''}${postId}:v:${idx}`;
+
+      if (playableSrc || isBlob || poster || hasBox) {
+        videoNodeMap.set(videoKey, {
+          video: v,
+          container,
+          idx,
+          postId: isNested ? '' : postId
+        });
+        videos.push({
+          src: playableSrc,
+          poster,
+          videoKey,
+          isLiveStream
+        });
       }
     }
 
@@ -215,6 +264,9 @@
       const w = img.naturalWidth || img.width || 0;
       const h = img.naturalHeight || img.height || 0;
       if ((w > 0 && w < 44) && (h > 0 && h < 44)) continue;
+      // Inline GIF emoji in the text: a 200x200 GIPHY file shown at ~28px.
+      const shown = img.getBoundingClientRect();
+      if (shown.width > 0 && shown.width < 44 && shown.height > 0 && shown.height < 44) continue;
 
       seenSrc.add(src);
       images.push({ src, alt: img.alt || '' });
@@ -288,16 +340,64 @@
 
   const BLOCK_TAGS = new Set(['DIV', 'P', 'BR', 'LI', 'SECTION', 'ARTICLE', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 
-  function extractStructuredText(root) {
+  const STRIP_BTN_ARIA_RE = /^(Like|Unlike|Comment|Reply|Repost|Remove repost|Share|Save|Unsave|Bookmark|More|Audio|Mute|Unmute|讚|取消讚|留言|回覆|轉發|分享|儲存|已儲存|取消儲存|收藏|更多|翻譯|Translate|See translation|See original|查看翻譯|顯示原文|顯示更多|See more)/i;
+  const STRIP_BTN_TEXT_RE = /^(Translate|翻譯|查看翻譯|顯示原文|儲存|已儲存|取消儲存|收藏|讚|留言|回覆|轉發|分享|更多|Audio is muted|已靜音|Follow|追蹤|Following|追蹤中|AI\s*內容|AI\s*info|\d+\s*\/\s*\d+)$/i;
+
+  const ACTION_LABEL_RE = /^(Like|Unlike|Comment|Reply|Repost|Remove repost|Share|讚|取消讚|收回讚|留言|回覆|轉發|移除轉發|分享)/i;
+  const LIKE_LABEL_RE = /^(Like|Unlike|讚|取消讚|收回讚)/i;
+
+  // The action bar is the row holding the like button. The post body ends there:
+  // after it come the counts ("1.4 萬") and, on the detail page, 排序 / 查看動態 /
+  // the reply box. Returns null when there is no like button.
+  function findActionBar(container) {
+    const buttons = Array.from(container.querySelectorAll('[role="button"], button'))
+      .filter((b) => isOwnedBy(b, container));
+    const likeBtn = buttons.find((b) => LIKE_LABEL_RE.test(getSvgActionLabel(b)));
+    if (!likeBtn) return null;
+    // The bar is the smallest ancestor that holds the like button and another action button.
+    for (let bar = likeBtn.parentElement; bar && bar !== container; bar = bar.parentElement) {
+      const hasOther = buttons.some((b) => b !== likeBtn && bar.contains(b) && ACTION_LABEL_RE.test(getSvgActionLabel(b)));
+      if (hasOther) return bar;
+    }
+    return likeBtn;
+  }
+
+  function getPlainTextWithoutSvg(el) {
     let out = '';
+    const walk = (n) => {
+      if (n.nodeType === Node.TEXT_NODE) {
+        out += n.nodeValue || '';
+        return;
+      }
+      if (n.nodeType !== Node.ELEMENT_NODE) return;
+      // SVG elements keep a lowercase tagName ("svg") in HTML documents.
+      const tag = n.tagName.toUpperCase();
+      if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT') return;
+      if (n !== el && n.getAttribute('data-pressable-container') === 'true') return;
+      for (const c of n.childNodes) walk(c);
+    };
+    walk(el);
+    return out.trim();
+  }
+
+  // Ends the walk at stopAt: that node and everything after it are left out.
+  function extractStructuredText(root, shouldSkip, stopAt = null) {
+    let out = '';
+    let stopped = false;
     function walk(node) {
+      if (stopped) return;
+      if (node === stopAt) {
+        stopped = true;
+        return;
+      }
       if (node.nodeType === Node.TEXT_NODE) {
         out += node.nodeValue || '';
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
-      const tag = node.tagName;
-      if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT') return;
+      if (node !== root && shouldSkip && shouldSkip(node)) return;
+      const tag = node.tagName.toUpperCase();
+      if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'VIDEO' || tag === 'AUDIO') return;
       if (tag === 'BR') {
         out += '\n';
         return;
@@ -306,6 +406,7 @@
       if (isBlock && out && !out.endsWith('\n')) out += '\n';
       for (const child of node.childNodes) {
         walk(child);
+        if (stopped) return;
       }
       if (isBlock && out && !out.endsWith('\n')) out += '\n';
     }
@@ -314,51 +415,45 @@
   }
 
   function extractBodyText(container, author, topicTag, actionButtons) {
-    const clone = container.cloneNode(true);
+    // Walk live DOM read-only instead of container.cloneNode(true): cloning a
+    // container that holds <video src="blob:..."> triggers Chromium's media load
+    // algorithm on the detached clone, causing failed blob: requests on every scrape.
+    const shouldSkip = (node) => {
+      if (node.getAttribute('data-pressable-container') === 'true') return true;
+      const tag = node.tagName.toUpperCase();
+      if (tag === 'SVG' || tag === 'VIDEO' || tag === 'AUDIO') return true;
 
-    // Strip nested quoted posts & all SVGs (removes <title>儲存</title>, <title>讚</title>, etc.)
-    clone.querySelectorAll('[data-pressable-container="true"], svg').forEach((n) => n.remove());
+      const aria = (node.getAttribute('aria-label') || '').trim();
+      if (aria === 'Video player' || aria === '影片播放器') return true;
 
-    // Strip videos & media players
-    clone.querySelectorAll('video, [aria-label="Video player"], [aria-label="影片播放器"]').forEach((n) => n.remove());
-
-    // Strip header links (author profile, timestamp, topic tag) & external link preview cards
-    clone.querySelectorAll('a').forEach((a) => {
-      if (a.querySelector('img')) {
-        a.remove();
-        return;
-      }
-      const href = a.getAttribute('href') || '';
-      if (a.querySelector('time')) {
-        a.remove();
-        return;
-      }
-      if (href.includes('tag_id=') || href.includes('serp_type=tags')) {
-        a.remove();
-        return;
-      }
-      if (/^\/@[^/]+\/?$/.test(href)) {
-        const txt = (a.textContent || '').trim();
-        if (!txt || txt === author || txt === `@${author}`) {
-          a.remove();
+      if (tag === 'A') {
+        if (node.querySelector('img') || node.querySelector('time')) return true;
+        const href = node.getAttribute('href') || '';
+        if (href.includes('tag_id=') || href.includes('serp_type=tags')) return true;
+        if (/^\/@[^/]+\/?$/.test(href)) {
+          const txt = getPlainTextWithoutSvg(node);
+          if (!txt || txt === author || txt === `@${author}`) return true;
         }
       }
-    });
 
-    // Strip action buttons, bookmark/save, More, Translate, carousel pills
-    clone.querySelectorAll('[role="button"], button').forEach((btn) => {
-      const text = (btn.textContent || '').trim();
-      const aria = (btn.getAttribute('aria-label') || '').trim();
-      if (
-        /^(Like|Unlike|Comment|Reply|Repost|Remove repost|Share|Save|Unsave|Bookmark|More|Audio|Mute|Unmute|讚|取消讚|留言|回覆|轉發|分享|儲存|已儲存|取消儲存|收藏|更多|翻譯|Translate|See translation|See original|查看翻譯|顯示原文|顯示更多|See more)/i.test(aria) ||
-        /^(Translate|翻譯|查看翻譯|顯示原文|儲存|已儲存|取消儲存|收藏|讚|留言|回覆|轉發|分享|更多|Audio is muted|已靜音|Follow|追蹤|Following|追蹤中|AI\s*內容|AI\s*info|\d+\s*\/\s*\d+)$/i.test(text)
-      ) {
-        btn.remove();
+      if (tag === 'BUTTON' || node.getAttribute('role') === 'button') {
+        if (STRIP_BTN_ARIA_RE.test(aria)) return true;
+        // Some buttons (e.g. like) are labelled only by their SVG <title>.
+        if (ACTION_LABEL_RE.test(getSvgActionLabel(node))) return true;
+        const text = getPlainTextWithoutSvg(node);
+        if (STRIP_BTN_TEXT_RE.test(text)) return true;
       }
-    });
 
-    // Extract text preserving real block line breaks even on detached clone
-    const rawText = extractStructuredText(clone).replace(/\u00A0/g, ' ');
+      // Thread-series pill ("1/2"): its parts are separate elements, so it would
+      // become three lines ("1", "/", "2") that the line filter below can't match.
+      if ((tag === 'DIV' || tag === 'SPAN') && /^\d+\s*\/\s*\d+$/.test((node.textContent || '').trim())) return true;
+
+      return false;
+    };
+
+    // The body ends at the action bar (讚 / 留言 / 轉發 / 分享): the counts, and on the
+    // detail page 排序 / 查看動態 / the reply box, come after it.
+    const rawText = extractStructuredText(container, shouldSkip, findActionBar(container)).replace(/\u00A0/g, ' ');
     let lines = rawText
       .split('\n')
       .map((l) => l.trim())
@@ -392,11 +487,16 @@
     }
 
     // Filter out standalone noise lines (carousel counters, AI badge, bookmark label, trailing action counts)
+    // Counts are stored without spaces ("1.4萬") but rendered with one ("1.4 萬").
+    const noSpace = (t) => t.replace(/\s+/g, '');
     const trailingCounts = new Set(
-      [actionButtons.likeCount, actionButtons.replyCount, actionButtons.repostCount, actionButtons.shareCount].filter(Boolean)
+      [actionButtons.likeCount, actionButtons.replyCount, actionButtons.repostCount, actionButtons.shareCount].filter(Boolean).map(noSpace)
     );
+    // Text drawn on top of a video (e.g. an Instagram watermark) isn't part of the post.
+    const overlayTexts = getVideoOverlayTexts(container);
     lines = lines.filter((line) => !/^(儲存|已儲存|AI\s*內容|AI\s*info|\d+\s*\/\s*\d+|Translate|查看翻譯|翻譯)$/i.test(line));
-    while (lines.length > 0 && trailingCounts.has(lines[lines.length - 1])) {
+    lines = lines.filter((line) => !overlayTexts.has(line));
+    while (lines.length > 0 && trailingCounts.has(noSpace(lines[lines.length - 1]))) {
       lines.pop();
     }
 
@@ -459,7 +559,7 @@
     const isAuthorBadge = rawTextHead.some((line) => /^(Author|作者)$/i.test(line));
 
     const actions = extractActions(container);
-    const media = extractMedia(container, authorAvatarSrc);
+    const media = extractMedia(container, authorAvatarSrc, postId, isNested);
     const linkCards = extractLinkCards(container);
     const bodyText = extractBodyText(container, author, topicTag, actions);
 
@@ -552,10 +652,61 @@
     return rect.width >= 100 && rect.height >= 20;
   }
 
+  // Threads' multi-column home (e.g. "為你推薦" + "已儲存") puts each column in its
+  // own overflow container: the window itself no longer scrolls, and posts from
+  // the extra columns would otherwise leak into the inbox.
+  const MAIN_FEED_TITLE_RE = /^(為你推薦|追蹤中|首頁|For you|Following|Home)$/i;
+
+  function getFeedColumns() {
+    const cols = new Set();
+    for (const post of document.querySelectorAll('[data-pressable-container="true"]')) {
+      if (post.closest('#to-outlook-root')) continue;
+      let cur = post.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const oy = getComputedStyle(cur).overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && cur.scrollHeight > cur.clientHeight + 50) {
+          cols.add(cur);
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    }
+    // The single-column home's right sidebar (趨勢 / 追蹤建議) also scrolls and holds
+    // [data-pressable-container]: it is never a feed column.
+    const sidebarRoots = Object.values(findSidebarSections()).filter(Boolean);
+    return Array.from(cols)
+      .filter((el) => !sidebarRoots.some((r) => r.contains(el) || el.contains(r)))
+      .map((el) => ({ el, title: getColumnTitle(el) }));
+  }
+
+  function getColumnTitle(col) {
+    let a = col.parentElement;
+    for (let depth = 0; a && a !== document.body && depth < 6; depth++, a = a.parentElement) {
+      const leaf = Array.from(a.querySelectorAll('span, div, h1, h2')).find((e) => {
+        if (col.contains(e) || e.children.length) return false;
+        const t = (e.textContent || '').trim();
+        return t.length > 0 && t.length < 20;
+      });
+      if (leaf) return leaf.textContent.trim();
+    }
+    return '';
+  }
+
+  function getMainFeedColumn(cols = getFeedColumns()) {
+    if (!cols.length) return null;
+    const main = cols.find((c) => MAIN_FEED_TITLE_RE.test(c.title));
+    if (main) return main.el;
+    // Fall back to the leftmost column.
+    return cols.sort((a, b) => a.el.getBoundingClientRect().left - b.el.getBoundingClientRect().left)[0].el;
+  }
+
   function getTopLevelContainers() {
     const all = Array.from(document.querySelectorAll('[data-pressable-container="true"]'));
+    const cols = isOnHomeFeed() ? getFeedColumns() : [];
+    const mainCol = cols.length > 1 ? getMainFeedColumn(cols) : null;
     return all.filter((el) => {
       if (el.closest('#to-outlook-root')) return false;
+      if (mainCol && !mainCol.contains(el)) return false;
       if (!isVisibleInActiveScreen(el)) return false;
       const parent = el.parentElement?.closest('[data-pressable-container="true"]');
       return !parent;
@@ -1271,6 +1422,15 @@
   }
 
   function triggerFeedScrollLoad() {
+    // Multi-column mode: window.scrollBy() does nothing, so scroll the main feed column.
+    // Like getTopLevelContainers(), only with two or more columns: a single column
+    // keeps the original window scroll.
+    const cols = getFeedColumns();
+    const main = cols.length > 1 ? getMainFeedColumn(cols) : null;
+    if (main) {
+      main.scrollBy({ top: Math.max(main.clientHeight * 1.4, 900), behavior: 'auto' });
+      return;
+    }
     const step = Math.max(window.innerHeight * 1.4, 900);
     window.scrollBy({ top: step, behavior: 'auto' });
   }
@@ -1306,18 +1466,47 @@
     return { ok: false };
   }
 
-  function loadMoreReplies() {
+  const MORE_REPLIES_RE = /^(顯示更多回覆|查看其他回覆|View more replies|Show more replies|Load more replies)/i;
+
+  function findMoreRepliesButton() {
     const candidates = Array.from(document.querySelectorAll('button, [role="button"], a'))
       .filter((el) => !el.closest('#to-outlook-root'));
-    const moreBtn = candidates.find((el) => {
-      const txt = (el.innerText || el.textContent || '').trim();
-      return /^(顯示更多回覆|查看其他回覆|View more replies|Show more replies|Load more replies)/i.test(txt);
-    });
-    if (moreBtn) {
-      moreBtn.click();
-    }
+    return candidates.find((el) => MORE_REPLIES_RE.test((el.innerText || el.textContent || '').trim())) || null;
+  }
+
+  function hasMoreRepliesButton() {
+    return Boolean(findMoreRepliesButton());
+  }
+
+  function loadMoreReplies() {
+    const moreBtn = findMoreRepliesButton();
+    if (moreBtn) moreBtn.click();
+    // Always scroll as before: Threads also lazy-loads replies on scroll when
+    // there is no "顯示更多回覆" button.
     triggerFeedScrollLoad();
-    return true;
+    return Boolean(moreBtn);
+  }
+
+  function getLiveVideo(videoKey) {
+    const ref = videoNodeMap.get(videoKey);
+    if (!ref) return null;
+    if (ref.video && document.contains(ref.video)) {
+      return ref.video;
+    }
+    const container =
+      (ref.container && document.contains(ref.container) ? ref.container : null) ||
+      (ref.postId ? liveNodeMap.get(ref.postId) : null);
+    if (container && document.contains(container)) {
+      const list = Array.from(container.querySelectorAll('video'))
+        .filter((v) => isOwnedBy(v, container));
+      const fresh = list[ref.idx] || list[0] || null;
+      if (fresh) {
+        ref.video = fresh;
+        ref.container = container;
+        return fresh;
+      }
+    }
+    return null;
   }
 
   function isMessagesPage() {
@@ -1358,6 +1547,7 @@
     triggerAction,
     triggerExpandSubReplies,
     loadMoreReplies,
+    hasMoreRepliesButton,
     navigateToPostDetail,
     navigateBackToFeed,
     navigateToHomeFeed,
@@ -1372,6 +1562,7 @@
     openDmConversation,
     sendDmMessage,
     triggerDmFilePicker,
-    attachDmFiles
+    attachDmFiles,
+    getLiveVideo
   };
 })();

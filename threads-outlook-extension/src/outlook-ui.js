@@ -77,6 +77,14 @@
     );
   }
 
+  function formatVideoTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '0:00';
+    const total = Math.floor(sec);
+    const m = Math.floor(total / 60);
+    const s = String(total % 60).padStart(2, '0');
+    return `${m}:${s}`;
+  }
+
   const ICONS = {
     hamburger: `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M2 3.5h12v1.2H2V3.5zm0 4h12v1.2H2V7.5zm0 4h12v1.2H2v-1.2z"/></svg>`,
     search: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8L14 14"/></svg>`,
@@ -114,7 +122,12 @@
     sort: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M5 3v10M5 13l-2.2-2.2M5 13l2.2-2.2M11 13V3M11 3L8.8 5.2M11 3l2.2 2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     refresh: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13 8a5 5 0 1 1-1.4-3.5M13 2.8v2.7h-2.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     external: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9.5 2.5h4v4M13.5 2.5L7 9M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3" stroke-linecap="round"/></svg>`,
-    close: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg>`
+    close: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg>`,
+    play: `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M4.2 2.8l9.2 5.2-9.2 5.2V2.8z"/></svg>`,
+    pause: `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect x="3.5" y="2.8" width="3.2" height="10.4" rx="0.8"/><rect x="9.3" y="2.8" width="3.2" height="10.4" rx="0.8"/></svg>`,
+    volumeOn: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6h2.8l3.4-2.8v9.6L5.3 10H2.5V6z" fill="currentColor" stroke="none"/><path d="M11 5.6a3.5 3.5 0 0 1 0 4.8M12.8 3.8a6 6 0 0 1 0 8.4"/></svg>`,
+    volumeOff: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6h2.8l3.4-2.8v9.6L5.3 10H2.5V6z" fill="currentColor" stroke="none"/><path d="M11 6l3.4 4M14.4 6L11 10"/></svg>`,
+    fullscreen: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>`
   };
 
   // ---- Gmail theme icons (Material-style, 20px) ----
@@ -201,12 +214,30 @@
       this.lightbox = null;
       this.helpOpen = false;
       this.dropdown = null;
+      this.activeLiveVideo = null;
 
       this._lastScrollTrigger = 0;
+      this._autoLoadMisses = 0;
       this._lastReadingFp = '';
       this._lastListFp = '';
+      // Reading pane is rendered in two layers (main card / replies slot) so
+      // streamed-in replies only patch the slot instead of rewriting the pane.
+      this._lastMainFp = '';
+      this._lastRepliesFp = '';
+      // Auto-load of the native "顯示更多回覆" button, keyed by post id.
+      this._autoMorePostId = null;
+      this._autoMoreAttempts = 0;
+      // Bounded retry state for threads that opened but scraped zero replies.
+      this._emptyReplyRetries = null;
       this._boundKeydown = this.handleKeydown.bind(this);
       this._boundDocClick = this.handleDocClick.bind(this);
+    }
+
+    // Invalidate the two-layer fingerprints (called when leaving the mail view
+    // so the next mail re-renders from scratch instead of patching a stale slot).
+    _invalidateReadingLayers() {
+      this._lastMainFp = '';
+      this._lastRepliesFp = '';
     }
 
     mount() {
@@ -224,6 +255,7 @@
     }
 
     unmount() {
+      this.stopActiveLiveVideo();
       document.removeEventListener('keydown', this._boundKeydown, true);
       document.removeEventListener('click', this._boundDocClick, true);
       if (this.root) {
@@ -309,13 +341,9 @@
 
       const listScroll = this.root.querySelector('#to-list-scroll');
       listScroll.addEventListener('scroll', () => {
-        if (this.bossMode || this.activeRail !== 'mail') return;
-        const nearBottom = listScroll.scrollTop + listScroll.clientHeight >= listScroll.scrollHeight - 260;
-        const now = Date.now();
-        if (nearBottom && now - this._lastScrollTrigger > 1600) {
-          this._lastScrollTrigger = now;
-          this.requestMoreFeedPosts();
-        }
+        // A user scroll gets another round of retries after the feed stopped growing.
+        this._autoLoadMisses = 0;
+        this.checkAutoLoad();
       });
 
       this.root.addEventListener('click', (e) => {
@@ -339,6 +367,7 @@
         Boolean(document.activeElement?.isContentEditable);
 
       if (e.key === 'Escape') {
+        if (document.fullscreenElement) return;
         e.preventDefault();
         e.stopPropagation();
         if (this.lightbox) {
@@ -452,23 +481,28 @@
       if (scraped.mode === 'detail') {
         if (scraped.mainPost) {
           const prev = this.feedPosts.get(scraped.mainPost.id);
-          if (!prev || this.postChanged(prev, scraped.mainPost)) {
-            this.feedPosts.set(scraped.mainPost.id, scraped.mainPost);
-            if (!this.feedOrder.includes(scraped.mainPost.id)) {
-              this.feedOrder.unshift(scraped.mainPost.id);
+          const mergedMain = this.mergePreservedPostMedia(prev, scraped.mainPost);
+          if (!prev || this.postChanged(prev, mergedMain)) {
+            this.feedPosts.set(mergedMain.id, mergedMain);
+            if (!this.feedOrder.includes(mergedMain.id)) {
+              this.feedOrder.unshift(mergedMain.id);
             }
             listChanged = true;
-            if (this.selectedPostId === scraped.mainPost.id) readingChanged = true;
+            if (this.selectedPostId === mergedMain.id) readingChanged = true;
           }
-          if (!this.selectedPostId || this.loadingRepliesId === scraped.mainPost.id) {
-            if (this.selectedPostId !== scraped.mainPost.id) readingChanged = true;
-            this.selectedPostId = scraped.mainPost.id;
-            this.readIds.add(scraped.mainPost.id);
+          if (!this.selectedPostId || this.loadingRepliesId === mergedMain.id) {
+            if (this.selectedPostId !== mergedMain.id) readingChanged = true;
+            this.selectedPostId = mergedMain.id;
+            this.readIds.add(mergedMain.id);
           }
-          const prevReplies = this.repliesByPostId.get(scraped.mainPost.id) || [];
+          const prevReplies = this.repliesByPostId.get(mergedMain.id) || [];
+          const prevRepliesById = new Map(prevReplies.map((r) => [r.id, r]));
+          const mergedReplies = scraped.replies.map((r) =>
+            this.mergePreservedPostMedia(prevRepliesById.get(r.id), r)
+          );
           const repliesDiffer =
-            scraped.replies.length !== prevReplies.length ||
-            scraped.replies.some((r, idx) => {
+            mergedReplies.length !== prevReplies.length ||
+            mergedReplies.some((r, idx) => {
               const p = prevReplies[idx];
               return (
                 !p ||
@@ -481,13 +515,39 @@
                 (p.linkCards?.length || 0) !== (r.linkCards?.length || 0)
               );
             });
-          if (repliesDiffer || this.loadingRepliesId === scraped.mainPost.id) {
-            this.repliesByPostId.set(scraped.mainPost.id, scraped.replies);
-            this.expandedRepliesIds.add(scraped.mainPost.id);
-            if (this.loadingRepliesId === scraped.mainPost.id) {
+          if (repliesDiffer || this.loadingRepliesId === mergedMain.id) {
+            this.repliesByPostId.set(mergedMain.id, mergedReplies);
+            this.expandedRepliesIds.add(mergedMain.id);
+            if (this.loadingRepliesId === mergedMain.id) {
               this.loadingRepliesId = null;
             }
+            if (scraped.replies.length && this._emptyReplyRetries?.postId === scraped.mainPost.id) {
+              this._emptyReplyRetries = null;
+            }
             readingChanged = true;
+          }
+
+          // Auto-load the remaining replies: once a thread is opened, tap the
+          // native "顯示更多回覆" button for the user — no manual "載入更多回覆".
+          if (
+            this._autoMorePostId !== scraped.mainPost.id &&
+            this.expandedRepliesIds.has(scraped.mainPost.id)
+          ) {
+            this._autoMorePostId = scraped.mainPost.id;
+            this._autoMoreAttempts = 0;
+            this._autoLoadMoreReplies(scraped.mainPost.id);
+          }
+
+          // Self-heal: an open thread that reports replies but scraped none
+          // usually means the replies weren't in the DOM yet at scrape time —
+          // retry instead of leaving the "目前尚無可顯示的回覆內容" state up.
+          if (
+            this.expandedRepliesIds.has(scraped.mainPost.id) &&
+            !scraped.replies.length &&
+            scraped.mainPost.replyCount > 0 &&
+            this.selectedPostId === scraped.mainPost.id
+          ) {
+            this._retryEmptyReplies(scraped.mainPost.id);
           }
         }
       } else if (scraped.mode === 'feed') {
@@ -497,10 +557,13 @@
             this.feedPosts.set(p.id, p);
             this.feedOrder.push(p.id);
             listChanged = true;
-          } else if (this.postChanged(existing, p)) {
-            this.feedPosts.set(p.id, p);
-            listChanged = true;
-            if (this.selectedPostId === p.id) readingChanged = true;
+          } else {
+            const merged = this.mergePreservedPostMedia(existing, p);
+            if (this.postChanged(existing, merged)) {
+              this.feedPosts.set(p.id, merged);
+              listChanged = true;
+              if (this.selectedPostId === p.id) readingChanged = true;
+            }
           }
         }
         if (this.loadingMore && listChanged) {
@@ -520,7 +583,57 @@
         if (readingChanged || (sideChanged && inSideFolder)) {
           this.renderReadingPane();
         }
+        // A list too short to scroll never fires a scroll event: start loading here.
+        if (listChanged) this.checkAutoLoad();
       }
+    }
+
+    // Click Threads' native "顯示更多回覆" button on its own a moment after the
+    // detail page settles, so all replies stream in without a manual tap.
+    // Retries briefly in case the button renders after the first scrape.
+    _autoLoadMoreReplies(postId) {
+      if (
+        this._autoMorePostId !== postId ||
+        this.selectedPostId !== postId ||
+        !this.expandedRepliesIds.has(postId)
+      ) return;
+      if (window.TO_PARSER?.hasMoreRepliesButton()) {
+        window.TO_PARSER.loadMoreReplies();
+        this.showToast('正在自動載入更多回覆…');
+        return;
+      }
+      if (++this._autoMoreAttempts < 3) {
+        setTimeout(() => this._autoLoadMoreReplies(postId), 1200);
+      }
+    }
+
+    // Bounded retry for a thread that opened but scraped zero replies: Threads
+    // often renders the replies a moment after the first scrape lands, so
+    // re-scrape a few times before showing the empty state.
+    _retryEmptyReplies(postId) {
+      if (!this._emptyReplyRetries || this._emptyReplyRetries.postId !== postId) {
+        this._emptyReplyRetries = { postId, count: 0 };
+      }
+      const state = this._emptyReplyRetries;
+      if (state.count >= 4) {
+        // Out of retries: drop the "loading" state so the pane shows the
+        // empty-replies message instead of loading forever.
+        if (!state.done) {
+          state.done = true;
+          this.renderReadingPane();
+        }
+        return;
+      }
+      state.count += 1;
+      setTimeout(() => {
+        if (
+          this.selectedPostId === postId &&
+          this.expandedRepliesIds.has(postId) &&
+          !(this.repliesByPostId.get(postId) || []).length
+        ) {
+          window.TO_CONTENT?.forceRescrape();
+        }
+      }, 1200 * state.count);
     }
 
     isGmail() {
@@ -561,6 +674,24 @@
       return changed;
     }
 
+    mergePreservedPostMedia(prev, next) {
+      if (!prev || !next) return next;
+      const mergeVideos = (oldList, newList) => {
+        if (!oldList?.length || !newList?.length) return newList;
+        const byKey = new Map(oldList.map((v) => [v.videoKey, v]));
+        return newList.map((v) => {
+          if (v.poster) return v;
+          const old = byKey.get(v.videoKey);
+          return old?.poster ? { ...v, poster: old.poster } : v;
+        });
+      };
+      const videos = mergeVideos(prev.videos, next.videos);
+      const quotedPost = next.quotedPost && prev.quotedPost
+        ? { ...next.quotedPost, videos: mergeVideos(prev.quotedPost.videos, next.quotedPost.videos) }
+        : next.quotedPost;
+      return { ...next, videos, quotedPost };
+    }
+
     postChanged(a, b) {
       return (
         a.likeCount !== b.likeCount ||
@@ -592,18 +723,42 @@
 
     toggleBossMode(forceValue) {
       this.bossMode = typeof forceValue === 'boolean' ? forceValue : !this.bossMode;
+      if (this.bossMode) this.stopActiveLiveVideo();
       window.TO_CONTENT?.syncMessagesView?.();
       this.dropdown = null;
       this.renderAll();
       this.showToast(this.bossMode ? '已切換至工作郵件檢視 (按 Esc 返回)' : '已返回郵件同步檢視');
     }
 
-    requestMoreFeedPosts() {
+    // Load more while the list is at (or near) its bottom. Called on scroll, after
+    // each load and after keyboard selection: a scroll event alone fires once, so
+    // a reader who stays at the bottom would otherwise get only one batch.
+    checkAutoLoad() {
+      if (!this.root || this.bossMode || this.activeRail !== 'mail' || this.loadingMore || this.isMessagesFolder()) return;
+      if (window.TO_PARSER && !window.TO_PARSER.isOnHomeFeed()) return;
+      // Stop after 3 loads in a row that added nothing (end of feed / no response).
+      if (this._autoLoadMisses >= 3) return;
+      const el = this.root.querySelector('#to-list-scroll');
+      if (!el) return;
+      // Preload while less than one screen (at least 600px) is left below, so the
+      // next batch is usually in before the reader reaches the last mail.
+      const preload = Math.max(600, el.clientHeight);
+      const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - preload;
+      if (!nearBottom) return;
+      const now = Date.now();
+      if (now - this._lastScrollTrigger <= 1600) return;
+      this._lastScrollTrigger = now;
+      this.requestMoreFeedPosts({ auto: true });
+    }
+
+    requestMoreFeedPosts({ auto = false } = {}) {
       if (window.TO_PARSER && !window.TO_PARSER.isOnHomeFeed()) {
         this.goHomeFeed();
         return;
       }
       if (this.loadingMore) return;
+      if (!auto) this._autoLoadMisses = 0;
+      const countBefore = this.feedPosts.size;
       this.loadingMore = true;
       this.renderMailList();
       window.TO_PARSER?.triggerFeedScrollLoad();
@@ -612,6 +767,8 @@
           this.loadingMore = false;
           if (this.root) this.renderMailList();
         }
+        this._autoLoadMisses = this.feedPosts.size > countBefore ? 0 : this._autoLoadMisses + 1;
+        this.checkAutoLoad();
       }, 3200);
     }
 
@@ -800,6 +957,11 @@
       const idx = list.findIndex((p) => p.id === curId);
       const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(list.length - 1, idx + delta));
       this.selectPost(list[nextIdx].id);
+      // Keep the keyboard selection in view; at the end of the list this also
+      // reaches the bottom, so checkAutoLoad() fetches the next batch.
+      const row = this.root?.querySelector(`#to-list-scroll .to-mail-row[data-post-id="${CSS.escape(list[nextIdx].id)}"]`);
+      row?.scrollIntoView({ block: 'nearest' });
+      if (delta > 0) this.checkAutoLoad();
     }
 
     selectPost(postId) {
@@ -819,6 +981,8 @@
       this.activeRail = 'mail';
       this.selectedPostId = postId;
       this.readIds.add(postId);
+      this._autoMorePostId = null;
+      this._autoMoreAttempts = 0;
       this.renderRail();
       this.renderFolders();
       this.renderRibbon();
@@ -1313,6 +1477,26 @@
         case 'save-draft':
           this.showToast('已將草稿儲存至「草稿」資料夾');
           break;
+        case 'live-video-toggle': {
+          e.stopPropagation();
+          const videoKey = el.dataset.videoKey;
+          const wrap = el.closest('.to-live-video');
+          if (videoKey && wrap) this.startOrToggleLiveVideo(videoKey, wrap);
+          break;
+        }
+        case 'live-video-mute': {
+          e.stopPropagation();
+          const videoKey = el.dataset.videoKey;
+          const wrap = el.closest('.to-live-video');
+          if (videoKey && wrap) this.toggleLiveVideoMute(videoKey, wrap);
+          break;
+        }
+        case 'live-video-fullscreen': {
+          e.stopPropagation();
+          const wrap = el.closest('.to-live-video');
+          if (wrap) this.toggleLiveVideoFullscreen(wrap);
+          break;
+        }
       }
     }
 
@@ -1340,6 +1524,7 @@
       if (!this.root) return;
       this._lastReadingFp = '';
       this._lastListFp = '';
+      this._invalidateReadingLayers();
       const searchInput = this.root.querySelector('.to-search-input');
       if (searchInput) {
         searchInput.placeholder = this.isGmail() ? '搜尋郵件' : '搜尋郵件、寄件者或主題...';
@@ -1835,6 +2020,8 @@
         const fp = 'rail:calendar';
         if (this._lastReadingFp === fp) return;
         this._lastReadingFp = fp;
+        this._invalidateReadingLayers();
+        this.stopActiveLiveVideo();
         pane.classList.remove('empty-wallpaper');
         const items = window.TO_FAKE_CALENDAR || [];
         pane.innerHTML = `
@@ -1863,6 +2050,8 @@
         const fp = 'rail:compose';
         if (this._lastReadingFp === fp) return;
         this._lastReadingFp = fp;
+        this._invalidateReadingLayers();
+        this.stopActiveLiveVideo();
         pane.classList.remove('empty-wallpaper');
         pane.innerHTML = `
           <div class="to-reading-card">
@@ -2043,6 +2232,8 @@
         const fp = item ? `side:${JSON.stringify(item)}` : 'empty';
         if (this._lastReadingFp === fp) return;
         this._lastReadingFp = fp;
+        this._invalidateReadingLayers();
+        this.stopActiveLiveVideo();
         if (!item) {
           pane.classList.add('empty-wallpaper');
           pane.innerHTML = '';
@@ -2098,6 +2289,8 @@
         const fp = 'empty';
         if (this._lastReadingFp === fp) return;
         this._lastReadingFp = fp;
+        this._invalidateReadingLayers();
+        this.stopActiveLiveVideo();
         pane.classList.add('empty-wallpaper');
         pane.innerHTML = '';
         return;
@@ -2110,6 +2303,8 @@
         const fp = `boss:${post.id}:${recipient}`;
         if (this._lastReadingFp === fp) return;
         this._lastReadingFp = fp;
+        this._invalidateReadingLayers();
+        this.stopActiveLiveVideo();
         pane.classList.remove('empty-wallpaper');
         pane.innerHTML = `
           <div class="to-reading-card">
@@ -2168,18 +2363,25 @@
       const isFlagged = this.flaggedIds.has(post.id);
       const replies = this.repliesByPostId.get(post.id) || [];
       const isRepliesOpen = this.expandedRepliesIds.has(post.id);
-      const isLoadingReplies = this.loadingRepliesId === post.id;
+      // Still "loading" while the empty-replies retry loop is pending, so the
+      // pane shows the loading message instead of a premature empty state.
+      const isLoadingReplies = this.loadingRepliesId === post.id ||
+        (isRepliesOpen && !replies.length && this._emptyReplyRetries?.postId === post.id && !this._emptyReplyRetries.done);
 
       const replySig = isRepliesOpen
         ? replies.map((r) => `${r.id}:${r.replyDepth}:${r.likeCount}:${r.isLiked}:${r.hasExpandReplies}:${r.linkCards?.length || 0}`).join('|')
         : '';
-      const readingFp = [
+      // Two-layer fingerprint: the main card and the replies slot change on
+      // different schedules. While Threads streams replies in batches, only
+      // the slot is patched — rewriting the whole pane on every pass was the
+      // visible flicker.
+      const mainFp = [
         post.id,
         subject,
         recipient,
         post.bodyText,
         post.images.map((i) => i.src).join(','),
-        post.videos.map((v) => v.src).join(','),
+        post.videos.map((v) => v.src || v.videoKey || '').join(','),
         (post.linkCards || []).map((c) => c.url).join(','),
         post.likeCount,
         post.replyCount,
@@ -2189,20 +2391,51 @@
         this.settings.hoverPeek,
         isSummaryOpen,
         isFlagged,
-        isRepliesOpen,
-        isLoadingReplies,
-        replySig
+        isRepliesOpen
       ].join('§');
+      const repliesFp = isRepliesOpen ? `${isLoadingReplies ? 'L' : ''}${replySig}` : '';
 
-      if (this._lastReadingFp === readingFp) return;
-      this._lastReadingFp = readingFp;
+      // The mail view is tracked by the two layers above; still move
+      // _lastReadingFp off the previous screen's value, or returning to that
+      // screen (close-reading -> 'empty', new-mail -> 'rail:compose') would be
+      // skipped as "unchanged".
+      this._lastReadingFp = 'mail';
+
+      if (this._lastMainFp === mainFp) {
+        if (this._lastRepliesFp === repliesFp) return;
+        // Only the replies changed: patch the slot in place, keep scroll.
+        this._lastRepliesFp = repliesFp;
+        const scrollEl = pane.querySelector('.to-reading-scroll');
+        const prevTop = scrollEl ? scrollEl.scrollTop : 0;
+        const slot = pane.querySelector('#to-replies-slot');
+        if (slot) {
+          setHtml(slot, this.renderRepliesHtml(replies, isLoadingReplies, isRevealed, post.id));
+        }
+        if (scrollEl) scrollEl.scrollTop = prevTop;
+        return;
+      }
+      this._lastMainFp = mainFp;
+      this._lastRepliesFp = repliesFp;
       pane.classList.remove('empty-wallpaper');
 
       const prevReadingScrollEl = pane.querySelector('.to-reading-scroll');
+      const samePost = this._lastRenderedReadingId === post.id;
       const prevReadingScrollTop =
-        prevReadingScrollEl && this._lastRenderedReadingId === post.id
+        prevReadingScrollEl && samePost
           ? prevReadingScrollEl.scrollTop
           : 0;
+
+      // Preserve an actively playing live video across same-post re-renders
+      // (e.g. liking or toggling summary); stop & mute it on post change or re-blur.
+      let resumeLiveSession = null;
+      if (this.activeLiveVideo) {
+        if (samePost && isRevealed) {
+          resumeLiveSession = this.detachLiveVideoForRerender();
+        } else {
+          this.stopActiveLiveVideo();
+        }
+      }
+
       this._lastRenderedReadingId = post.id;
       const postHasLinkThumbs = (post.linkCards || []).some((c) => Boolean(c.thumb));
       const repliesHaveVisualMedia = replies.some(
@@ -2321,7 +2554,7 @@
               </div>
             </div>
 
-            ${isRepliesOpen ? this.renderRepliesHtml(replies, isLoadingReplies, isRevealed, post.id) : ''}
+            ${isRepliesOpen ? `<div id="to-replies-slot">${this.renderRepliesHtml(replies, isLoadingReplies, isRevealed, post.id)}</div>` : ''}
           </div>
         </div>
       `;
@@ -2329,6 +2562,17 @@
       const nextReadingScrollEl = pane.querySelector('.to-reading-scroll');
       if (nextReadingScrollEl && prevReadingScrollTop > 0) {
         nextReadingScrollEl.scrollTop = prevReadingScrollTop;
+      }
+
+      if (resumeLiveSession) {
+        const nextWrap = Array.from(pane.querySelectorAll('.to-live-video'))
+          .find((el) => el.dataset.videoKey === resumeLiveSession.videoKey);
+        if (nextWrap) {
+          this.bindLiveVideoSession(resumeLiveSession, nextWrap);
+        } else {
+          this.activeLiveVideo = resumeLiveSession;
+          this.stopActiveLiveVideo();
+        }
       }
     }
 
@@ -2348,18 +2592,334 @@
         </div>
       `).join('');
 
-      const vidHtml = (post.videos || []).map((v, idx) => `
-        <div class="to-media-item ${blurClass}"
-             ${!isRevealed ? `data-action="toggle-reveal-media" data-post-id="${escapeHtml(revealId)}"` : ''}>
-          ${v.src
-            ? `<video src="${escapeHtml(v.src)}" ${v.poster ? `poster="${escapeHtml(v.poster)}"` : ''} controls muted playsinline preload="metadata"></video>`
-            : `<img src="${escapeHtml(v.poster)}" alt="影片縮圖" loading="lazy" />`
-          }
-          ${!isRevealed ? `<div class="to-media-badge"><span>影片附件 #${idx + 1}（預設靜音）</span></div>` : ''}
-        </div>
-      `).join('');
+      const vidHtml = (post.videos || []).map((v, idx) => {
+        if (v.src && !v.isLiveStream) {
+          return `
+            <div class="to-media-item ${blurClass}"
+                 ${!isRevealed ? `data-action="toggle-reveal-media" data-post-id="${escapeHtml(revealId)}"` : ''}>
+              <video src="${escapeHtml(v.src)}" ${v.poster ? `poster="${escapeHtml(v.poster)}"` : ''} controls muted playsinline preload="metadata"></video>
+              ${!isRevealed ? `<div class="to-media-badge"><span>影片附件 #${idx + 1}（預設靜音）</span></div>` : ''}
+            </div>
+          `;
+        }
+        const vKey = escapeHtml(v.videoKey || '');
+        return `
+          <div class="to-media-item to-live-video ${blurClass}"
+               data-video-key="${vKey}"
+               ${!isRevealed ? `data-action="toggle-reveal-media" data-post-id="${escapeHtml(revealId)}"` : ''}>
+            <video class="to-live-video-el" autoplay muted playsinline ${v.poster ? `poster="${escapeHtml(v.poster)}"` : ''} ${isRevealed ? `data-action="live-video-toggle" data-video-key="${vKey}"` : ''}></video>
+            ${isRevealed ? `
+              <div class="to-live-controls">
+                <button class="to-live-ctrl-btn" data-action="live-video-toggle" data-video-key="${vKey}" data-role="play-btn" title="播放 / 暫停">${ICONS.play}</button>
+                <input class="to-live-seek" type="range" min="0" max="1000" value="0" step="1" data-role="seek" aria-label="播放進度" disabled />
+                <span class="to-live-time" data-role="time">0:00</span>
+                <button class="to-live-ctrl-btn" data-action="live-video-mute" data-video-key="${vKey}" data-role="mute-btn" title="靜音 / 取消靜音">${ICONS.volumeOff}</button>
+                <button class="to-live-ctrl-btn" data-action="live-video-fullscreen" data-video-key="${vKey}" title="全螢幕">${ICONS.fullscreen}</button>
+              </div>
+            ` : `<div class="to-media-badge"><span>影片附件 #${idx + 1}（預設靜音）</span></div>`}
+          </div>
+        `;
+      }).join('');
 
       return `<div class="to-media-grid">${imgHtml}${vidHtml}</div>`;
+    }
+
+    startOrToggleLiveVideo(videoKey, containerEl) {
+      const cur = this.activeLiveVideo;
+      if (cur && cur.videoKey === videoKey && cur.containerEl === containerEl) {
+        if (!cur.origVideo || !document.contains(cur.origVideo)) {
+          this.stopActiveLiveVideo();
+        } else {
+          if (cur.origVideo.paused || cur.origVideo.ended) {
+            cur.wantPlay = true;
+            try { cur.origVideo.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (_) {}
+            if (cur.origVideo.ended) {
+              try { cur.origVideo.currentTime = 0; } catch (_) {}
+            }
+            cur.attachStream?.();
+            cur.origVideo.play().catch(() => {});
+            cur.mirrorVideo?.play().catch(() => {});
+          } else {
+            cur.wantPlay = false;
+            cur.origVideo.pause();
+          }
+          cur.syncUI?.();
+          return;
+        }
+      }
+
+      this.stopActiveLiveVideo();
+
+      const origVideo = window.TO_PARSER?.getLiveVideo(videoKey);
+      if (!origVideo) {
+        this.showToast('原始影片已不在目前頁面，請點擊「開啟原文」觀看');
+        return;
+      }
+
+      const captureFn = origVideo.captureStream || origVideo.mozCaptureStream;
+      if (typeof captureFn !== 'function') {
+        this.showToast('瀏覽器不支援串流鏡像，請點擊「開啟原文」觀看');
+        return;
+      }
+
+      try {
+        origVideo.scrollIntoView({ block: 'center', behavior: 'instant' });
+      } catch (_) {}
+
+      // Default muted for office/stealth safety; user can unmute via the control bar.
+      origVideo.muted = true;
+      if (origVideo.readyState >= 1 && !origVideo.paused && origVideo.currentTime > 0.5) {
+        try { origVideo.currentTime = 0; } catch (_) {}
+      }
+
+      const session = {
+        videoKey,
+        origVideo,
+        captureFn,
+        stream: null,
+        mirrorVideo: null,
+        containerEl: null,
+        wantPlay: true,
+        seeking: false,
+        attachStream: null,
+        syncUI: null,
+        cleanup: null
+      };
+
+      const ok = this.bindLiveVideoSession(session, containerEl);
+      if (!ok) {
+        this.stopActiveLiveVideo();
+        this.showToast('此影片無法直接鏡像播放，請點擊「開啟原文」觀看');
+        return;
+      }
+
+      origVideo.play().catch(() => {});
+      session.syncUI?.();
+    }
+
+    bindLiveVideoSession(session, containerEl) {
+      const mirrorVideo = containerEl.querySelector('.to-live-video-el');
+      if (!mirrorVideo) return false;
+
+      const playBtn = containerEl.querySelector('[data-role="play-btn"]');
+      const muteBtn = containerEl.querySelector('[data-role="mute-btn"]');
+      const seekEl = containerEl.querySelector('[data-role="seek"]');
+      const timeEl = containerEl.querySelector('[data-role="time"]');
+      const { origVideo, captureFn } = session;
+
+      session.containerEl = containerEl;
+      session.mirrorVideo = mirrorVideo;
+      this.activeLiveVideo = session;
+
+      const attachStream = () => {
+        const hasLiveTrack =
+          session.stream &&
+          session.stream.getVideoTracks().some((t) => t.readyState === 'live');
+        if (hasLiveTrack && mirrorVideo.srcObject === session.stream) {
+          if (mirrorVideo.paused) mirrorVideo.play().catch(() => {});
+          return true;
+        }
+        try {
+          if (session.stream && !hasLiveTrack) {
+            session.stream.getTracks().forEach((t) => t.stop());
+            session.stream = null;
+          }
+          if (!session.stream) {
+            session.stream = captureFn.call(origVideo);
+            session.stream.addEventListener?.('addtrack', () => {
+              session.mirrorVideo?.play().catch(() => {});
+            });
+          }
+          // Always keep mirror muted; audio plays once directly from origVideo.
+          mirrorVideo.muted = true;
+          mirrorVideo.srcObject = session.stream;
+          mirrorVideo.play().catch(() => {});
+          return true;
+        } catch (_) {
+          return false;
+        }
+      };
+
+      const syncUI = () => {
+        const isPlaying = !origVideo.paused && !origVideo.ended;
+        if (playBtn) {
+          playBtn.innerHTML = isPlaying ? ICONS.pause : ICONS.play;
+          playBtn.title = isPlaying ? '暫停' : '播放';
+        }
+        if (muteBtn) {
+          const muted = origVideo.muted || origVideo.volume === 0;
+          muteBtn.innerHTML = muted ? ICONS.volumeOff : ICONS.volumeOn;
+          muteBtn.title = muted ? '取消靜音' : '靜音';
+        }
+        const dur = origVideo.duration;
+        const curTime = origVideo.currentTime || 0;
+        const hasDur = Number.isFinite(dur) && dur > 0;
+        if (seekEl) {
+          seekEl.disabled = !hasDur;
+          if (!session.seeking && hasDur) {
+            seekEl.value = String(Math.min(1000, Math.max(0, Math.round((curTime / dur) * 1000))));
+          }
+        }
+        if (timeEl) {
+          timeEl.textContent = hasDur
+            ? `${formatVideoTime(curTime)} / ${formatVideoTime(dur)}`
+            : formatVideoTime(curTime);
+        }
+      };
+
+      const onMediaReady = () => {
+        attachStream();
+        if (session.wantPlay && origVideo.paused && !origVideo.ended) {
+          origVideo.play().catch(() => {});
+        }
+        syncUI();
+      };
+
+      const onPlay = () => {
+        attachStream();
+        syncUI();
+      };
+
+      const onEnded = () => {
+        if (!origVideo.loop) session.wantPlay = false;
+        syncUI();
+      };
+
+      const onSeekStart = () => { session.seeking = true; };
+      const onSeekEnd = () => { session.seeking = false; };
+      const onSeekInput = () => {
+        const dur = origVideo.duration;
+        if (!Number.isFinite(dur) || dur <= 0) return;
+        const nextTime = (Number(seekEl.value) / 1000) * dur;
+        try { origVideo.currentTime = nextTime; } catch (_) {}
+        if (timeEl) {
+          timeEl.textContent = `${formatVideoTime(nextTime)} / ${formatVideoTime(dur)}`;
+        }
+      };
+
+      origVideo.addEventListener('loadedmetadata', onMediaReady);
+      origVideo.addEventListener('loadeddata', onMediaReady);
+      origVideo.addEventListener('canplay', onMediaReady);
+      origVideo.addEventListener('playing', onPlay);
+      origVideo.addEventListener('play', onPlay);
+      origVideo.addEventListener('pause', syncUI);
+      origVideo.addEventListener('ended', onEnded);
+      origVideo.addEventListener('timeupdate', syncUI);
+      origVideo.addEventListener('durationchange', syncUI);
+      origVideo.addEventListener('volumechange', syncUI);
+
+      if (seekEl) {
+        seekEl.addEventListener('pointerdown', onSeekStart);
+        seekEl.addEventListener('pointerup', onSeekEnd);
+        seekEl.addEventListener('pointercancel', onSeekEnd);
+        seekEl.addEventListener('input', onSeekInput);
+        seekEl.addEventListener('change', onSeekEnd);
+      }
+
+      session.attachStream = attachStream;
+      session.syncUI = syncUI;
+      session.cleanup = () => {
+        origVideo.removeEventListener('loadedmetadata', onMediaReady);
+        origVideo.removeEventListener('loadeddata', onMediaReady);
+        origVideo.removeEventListener('canplay', onMediaReady);
+        origVideo.removeEventListener('playing', onPlay);
+        origVideo.removeEventListener('play', onPlay);
+        origVideo.removeEventListener('pause', syncUI);
+        origVideo.removeEventListener('ended', onEnded);
+        origVideo.removeEventListener('timeupdate', syncUI);
+        origVideo.removeEventListener('durationchange', syncUI);
+        origVideo.removeEventListener('volumechange', syncUI);
+        if (seekEl) {
+          seekEl.removeEventListener('pointerdown', onSeekStart);
+          seekEl.removeEventListener('pointerup', onSeekEnd);
+          seekEl.removeEventListener('pointercancel', onSeekEnd);
+          seekEl.removeEventListener('input', onSeekInput);
+          seekEl.removeEventListener('change', onSeekEnd);
+        }
+      };
+
+      const attached = attachStream();
+      syncUI();
+      return attached;
+    }
+
+    detachLiveVideoForRerender() {
+      const s = this.activeLiveVideo;
+      if (!s) return null;
+      this.activeLiveVideo = null;
+      try { s.cleanup?.(); } catch (_) {}
+      try {
+        if (s.mirrorVideo) {
+          s.mirrorVideo.pause();
+          s.mirrorVideo.srcObject = null;
+        }
+      } catch (_) {}
+      s.cleanup = null;
+      s.mirrorVideo = null;
+      s.containerEl = null;
+      return s;
+    }
+
+    stopActiveLiveVideo() {
+      const s = this.activeLiveVideo;
+      if (!s) return;
+      this.activeLiveVideo = null;
+      try { s.cleanup?.(); } catch (_) {}
+      try {
+        s.origVideo?.pause();
+        if (s.origVideo) s.origVideo.muted = true;
+      } catch (_) {}
+      try {
+        if (s.stream) {
+          s.stream.getTracks().forEach((t) => t.stop());
+        }
+      } catch (_) {}
+      try {
+        if (s.mirrorVideo) {
+          s.mirrorVideo.pause();
+          s.mirrorVideo.srcObject = null;
+        }
+      } catch (_) {}
+      if (s.containerEl) {
+        const playBtn = s.containerEl.querySelector('[data-role="play-btn"]');
+        const muteBtn = s.containerEl.querySelector('[data-role="mute-btn"]');
+        const seekEl = s.containerEl.querySelector('[data-role="seek"]');
+        const timeEl = s.containerEl.querySelector('[data-role="time"]');
+        if (playBtn) {
+          playBtn.innerHTML = ICONS.play;
+          playBtn.title = '播放 / 暫停';
+        }
+        if (muteBtn) {
+          muteBtn.innerHTML = ICONS.volumeOff;
+          muteBtn.title = '靜音 / 取消靜音';
+        }
+        if (seekEl) {
+          seekEl.value = '0';
+          seekEl.disabled = true;
+        }
+        if (timeEl) timeEl.textContent = '0:00';
+      }
+    }
+
+    toggleLiveVideoMute(videoKey, containerEl) {
+      if (!this.activeLiveVideo || this.activeLiveVideo.videoKey !== videoKey) {
+        this.startOrToggleLiveVideo(videoKey, containerEl);
+      }
+      const s = this.activeLiveVideo;
+      if (!s || s.videoKey !== videoKey || !s.origVideo) return;
+      s.origVideo.muted = !s.origVideo.muted;
+      if (!s.origVideo.muted && s.origVideo.volume === 0) {
+        s.origVideo.volume = 1;
+      }
+      s.syncUI?.();
+    }
+
+    toggleLiveVideoFullscreen(containerEl) {
+      if (document.fullscreenElement === containerEl) {
+        document.exitFullscreen?.().catch(() => {});
+      } else {
+        containerEl.requestFullscreen?.().catch(() => {});
+      }
     }
 
     renderQuotedHtml(quoted, isRevealed, revealTargetId) {

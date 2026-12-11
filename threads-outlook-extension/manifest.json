@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Threads Outlook Mode",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "將 Threads 介面偽裝成新版 Outlook 深色模式，支援圖片模糊隱私橫幅、一鍵老闆鍵 (Esc)、回覆串展開與快速開關。",
   "icons": {
     "16": "icons/icon16.png",
