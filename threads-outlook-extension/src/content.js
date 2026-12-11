@@ -198,6 +198,18 @@
     clearTimeout(scrapeTimer);
   }
 
+  function syncMessagesView(forceRaw) {
+    if (typeof forceRaw === 'boolean') {
+      ui?.setRawMessagesMode?.(forceRaw);
+    }
+    const onMessages = Boolean(settings.enabled) &&
+      Boolean(window.TO_PARSER?.isMessagesPage?.());
+    const showRaw = onMessages && Boolean(ui?.rawMessagesMode) && !ui?.bossMode;
+    document.documentElement.classList.toggle('to-messages-view', showRaw);
+    ui?.setMessagesView?.(onMessages, showRaw);
+    return showRaw;
+  }
+
   function activate() {
     document.documentElement.classList.add('to-outlook-active');
     document.documentElement.classList.remove('to-outlook-boot');
@@ -208,6 +220,7 @@
       ui.updateSettings(settings);
     }
     ui.mount();
+    syncMessagesView();
     applyTabDisguise(true);
     startObserver();
     scheduleScrape(50);
@@ -217,7 +230,8 @@
   }
 
   function deactivate() {
-    document.documentElement.classList.remove('to-outlook-active', 'to-outlook-boot', 'to-theme-gmail');
+    document.documentElement.classList.remove('to-outlook-active', 'to-outlook-boot', 'to-theme-gmail', 'to-messages-view');
+    ui?.setMessagesView?.(false);
     stopObserver();
     if (ui) {
       ui.unmount();
@@ -248,11 +262,14 @@
     if (location.href !== lastUrl) {
       lastUrl = location.href;
       if (settings.enabled) {
-        scheduleScrape(450);
-        setTimeout(() => scheduleScrape(0), 1400);
+        const showRaw = syncMessagesView();
+        if (!showRaw) {
+          scheduleScrape(450);
+          setTimeout(() => scheduleScrape(0), 1400);
+        }
       }
     }
-  }, 500);
+  }, 350);
 
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -299,6 +316,9 @@
     },
     forceRescrape() {
       scheduleScrape(30);
+    },
+    syncMessagesView(forceRaw) {
+      return syncMessagesView(forceRaw);
     },
     getUI() {
       return ui;

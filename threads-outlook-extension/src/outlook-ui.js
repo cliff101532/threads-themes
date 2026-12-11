@@ -171,6 +171,15 @@
       this.selectedPostId = null;
       this.bossSelectedId = 'boss-2';
       this.bossMode = false;
+      this.inMessagesView = false;
+      this.rawMessagesMode = false;
+      this.dmConversations = [];
+      this.dmActiveConvId = '';
+      this.dmActiveTitle = '';
+      this.dmMessages = [];
+      this.dmHasComposer = false;
+      this.dmDraft = '';
+      this.dmPendingFiles = [];
       this.folderCollapsed = false;
       this.activeFolder = 'inbox';
       this.activeRail = 'mail';
@@ -281,6 +290,10 @@
         <div id="to-modal-slot"></div>
         <div id="to-dropdown-slot"></div>
         <div class="to-toast" id="to-toast"></div>
+        <div class="to-dm-bar" id="to-dm-bar">
+          <button type="button" class="to-dm-bar-btn primary" data-action="exit-messages">← 返回信箱偽裝</button>
+          <button type="button" class="to-dm-bar-btn" data-action="boss-toggle" title="切換工作郵件畫面 (Esc)">老闆鍵 (Esc)</button>
+        </div>
       `;
     }
 
@@ -322,7 +335,8 @@
 
     handleKeydown(e) {
       if (!this.root) return;
-      const inInput = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
+      const inInput = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) ||
+        Boolean(document.activeElement?.isContentEditable);
 
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -345,6 +359,8 @@
         this.toggleBossMode();
         return;
       }
+
+      if (this.rawMessagesMode && !this.bossMode) return;
 
       if (this.lightbox) {
         if (e.key === 'ArrowRight') {
@@ -387,6 +403,51 @@
       let listChanged = scraped.mode !== this.lastScrapedMode;
       let readingChanged = false;
       this.lastScrapedMode = scraped.mode;
+
+      if (scraped.mode === 'messages') {
+        const prevConvsSig = JSON.stringify(this.dmConversations);
+        const nextConvsSig = JSON.stringify(scraped.conversations || []);
+        if (prevConvsSig !== nextConvsSig) {
+          this.dmConversations = scraped.conversations || [];
+          listChanged = true;
+        }
+        const prevMsgsSig = JSON.stringify({
+          id: this.dmActiveConvId,
+          title: this.dmActiveTitle,
+          msgs: this.dmMessages,
+          comp: this.dmHasComposer
+        });
+        const nextActiveId = scraped.activeConvId || this.dmActiveConvId;
+        const nextMsgsSig = JSON.stringify({
+          id: nextActiveId,
+          title: scraped.activeTitle || '',
+          msgs: scraped.messages || [],
+          comp: Boolean(scraped.hasComposer)
+        });
+        if (prevMsgsSig !== nextMsgsSig) {
+          this.dmActiveConvId = nextActiveId;
+          this.dmActiveTitle = scraped.activeTitle || '';
+          this.dmMessages = scraped.messages || [];
+          this.dmHasComposer = Boolean(scraped.hasComposer);
+          readingChanged = true;
+        }
+        if (!this.bossMode && this.activeFolder !== 'messages') {
+          this.activeFolder = 'messages';
+          this.activeRail = 'mail';
+          listChanged = true;
+          readingChanged = true;
+        }
+        if (this.root) {
+          if (listChanged) {
+            this.renderFolders();
+            this.renderMailList();
+          }
+          if (readingChanged) {
+            this.renderReadingPane();
+          }
+        }
+        return;
+      }
 
       if (scraped.mode === 'detail') {
         if (scraped.mainPost) {
@@ -471,6 +532,10 @@
         (this.activeFolder === 'trending' || this.activeFolder === 'suggested');
     }
 
+    isMessagesFolder() {
+      return !this.bossMode && this.activeRail === 'mail' && this.activeFolder === 'messages';
+    }
+
     getSideItems() {
       return this.activeFolder === 'trending' ? this.sidebarTrending : this.sidebarSuggested;
     }
@@ -509,8 +574,25 @@
       );
     }
 
+    setRawMessagesMode(val) {
+      this.rawMessagesMode = Boolean(val);
+    }
+
+    setMessagesView(onMessages, showRaw = false) {
+      const next = Boolean(onMessages);
+      const nextRaw = Boolean(showRaw);
+      this.inMessagesView = next;
+      this.rawMessagesMode = nextRaw;
+      if (next && !this.bossMode && this.activeFolder !== 'messages') {
+        this.activeFolder = 'messages';
+        this.activeRail = 'mail';
+        if (this.root) this.renderAll();
+      }
+    }
+
     toggleBossMode(forceValue) {
       this.bossMode = typeof forceValue === 'boolean' ? forceValue : !this.bossMode;
+      window.TO_CONTENT?.syncMessagesView?.();
       this.dropdown = null;
       this.renderAll();
       this.showToast(this.bossMode ? '已切換至工作郵件檢視 (按 Esc 返回)' : '已返回郵件同步檢視');
@@ -794,6 +876,82 @@
         case 'go-home-feed':
           this.goHomeFeed();
           break;
+        case 'open-messages':
+          this.bossMode = false;
+          this.rawMessagesMode = false;
+          this.activeRail = 'mail';
+          this.activeFolder = 'messages';
+          this.dropdown = null;
+          this.renderAll();
+          window.TO_CONTENT?.syncMessagesView?.(false);
+          if (!window.TO_PARSER?.isMessagesPage?.()) {
+            window.TO_PARSER?.navigateToMessages();
+          }
+          setTimeout(() => window.TO_CONTENT?.forceRescrape(), 350);
+          setTimeout(() => window.TO_CONTENT?.forceRescrape(), 1100);
+          setTimeout(() => window.TO_CONTENT?.forceRescrape(), 2200);
+          break;
+        case 'select-dm': {
+          const dmId = el.dataset.dmId;
+          if (!dmId) break;
+          this.dmActiveConvId = dmId;
+          this.dmPendingFiles = [];
+          const conv = this.dmConversations.find((c) => c.id === dmId);
+          if (conv) this.dmActiveTitle = conv.name;
+          window.TO_PARSER?.openDmConversation(dmId);
+          this.renderMailList();
+          this.renderReadingPane();
+          setTimeout(() => window.TO_CONTENT?.forceRescrape(), 350);
+          setTimeout(() => window.TO_CONTENT?.forceRescrape(), 1000);
+          break;
+        }
+        case 'attach-dm': {
+          const res = window.TO_PARSER?.triggerDmFilePicker((names) => {
+            this.dmPendingFiles = names;
+            this._lastReadingFp = '';
+            this.renderReadingPane();
+            this.showToast(`已附加 ${names.length} 個檔案，按「傳送」即可送出`);
+          });
+          if (!res?.ok) {
+            this.showToast('找不到圖片上傳欄位，請先選擇對話或點「原版私訊」');
+          }
+          break;
+        }
+        case 'send-dm': {
+          const now = Date.now();
+          if (this._lastDmSendAt && now - this._lastDmSendAt < 350) break;
+          const input = this.root.querySelector('#to-dm-reply-input');
+          const text = (input?.value || this.dmDraft || '').trim();
+          const hasAttachment = this.dmPendingFiles.length > 0;
+          if (!text && !hasAttachment) break;
+          this._lastDmSendAt = now;
+          const ok = window.TO_PARSER?.sendDmMessage(text, { allowEmpty: hasAttachment });
+          if (ok) {
+            this.dmDraft = '';
+            this.dmPendingFiles = [];
+            if (input) input.value = '';
+            this._lastReadingFp = '';
+            this.renderReadingPane();
+            this.showToast(hasAttachment ? '已傳送圖片與訊息' : '已傳送訊息');
+            setTimeout(() => {
+              this.root?.querySelector('#to-dm-reply-input')?.focus();
+            }, 220);
+            setTimeout(() => window.TO_CONTENT?.forceRescrape(), 600);
+            setTimeout(() => window.TO_CONTENT?.forceRescrape(), 1600);
+            setTimeout(() => window.TO_CONTENT?.forceRescrape(), 2800);
+          } else {
+            this.showToast('找不到私訊輸入框，請先選擇對話或切換原版檢視');
+          }
+          break;
+        }
+        case 'toggle-raw-dm':
+          window.TO_CONTENT?.syncMessagesView?.(true);
+          break;
+        case 'exit-messages':
+          this.bossMode = false;
+          window.TO_CONTENT?.syncMessagesView?.(false);
+          window.TO_CONTENT?.forceRescrape();
+          break;
         case 'menu-view':
           this.openDropdown(el, [
             { label: `${this.settings.blurMedia ? '✓ ' : ''}預設模糊圖片與影片`, onClick: () => window.TO_CONTENT?.updateOption('blurMedia', !this.settings.blurMedia) },
@@ -882,7 +1040,10 @@
           this.activeFolder = el.dataset.folder;
           this.authorFilter = '';
           this.topicFilter = null;
-          if (el.dataset.folder === 'inbox' && !this.bossMode && window.TO_PARSER && !window.TO_PARSER.isOnHomeFeed()) {
+          this.rawMessagesMode = false;
+          window.TO_CONTENT?.syncMessagesView?.(false);
+          if ((el.dataset.folder === 'inbox' || window.TO_PARSER?.isMessagesPage?.()) &&
+              !this.bossMode && window.TO_PARSER && !window.TO_PARSER.isOnHomeFeed()) {
             this.goHomeFeed();
             return;
           }
@@ -1070,6 +1231,11 @@
           this.renderMailList();
           break;
         case 'list-refresh':
+          if (this.isMessagesFolder()) {
+            window.TO_CONTENT?.forceRescrape();
+            this.showToast('已重新同步私訊');
+            break;
+          }
           this.requestMoreFeedPosts();
           window.TO_CONTENT?.forceRescrape();
           break;
@@ -1299,6 +1465,7 @@
           ${nav({ label: '02_專案通知', icon: GM.labelDot('#fdcfe8'), action: 'select-folder', attrs: folder('external'), active: onMail && this.activeFolder === 'external', count: mediaCount })}
           ${this.bossMode ? '' : nav({ label: '03_最新趨勢話題', icon: GM.labelDot('#aecbfa'), action: 'select-folder', attrs: folder('trending'), active: onMail && this.activeFolder === 'trending', count: this.sidebarTrending.length })}
           ${this.bossMode ? '' : nav({ label: '04_追蹤建議', icon: GM.labelDot('#a8dab5'), action: 'select-folder', attrs: folder('suggested'), active: onMail && this.activeFolder === 'suggested', count: this.sidebarSuggested.length })}
+          ${this.bossMode ? '' : nav({ label: '05_即時通訊 (私訊)', icon: GM.labelDot('#f6aea9'), action: 'open-messages', active: onMail && this.activeFolder === 'messages', count: this.dmConversations.filter((c) => c.unread).length })}
           ${nav({ label: '99_noreply', icon: GM.labelDot('#8ab4f8'), action: 'boss-toggle', count: 5 })}
         `);
         return;
@@ -1340,6 +1507,11 @@
           ${ICONS.folder}
           <span class="to-folder-name">04_追蹤建議</span>
           <span class="to-folder-count">${this.sidebarSuggested.length || ''}</span>
+        </button>
+        <button class="to-folder-item ${this.activeFolder === 'messages' ? 'active' : ''}" data-action="open-messages">
+          ${ICONS.inbox}
+          <span class="to-folder-name">05_即時通訊 (私訊)</span>
+          <span class="to-folder-count">${this.dmConversations.filter((c) => c.unread).length || ''}</span>
         </button>`}
 
         <div class="to-folder-divider"></div>
@@ -1383,6 +1555,7 @@
         hot: '01_重點追蹤',
         trending: '03_最新趨勢話題',
         suggested: '04_追蹤建議',
+        messages: '05_即時通訊 (私訊)',
         sent: '寄件備份',
         deleted: '已刪除的項目'
       };
@@ -1405,6 +1578,66 @@
           <button class="to-icon-btn ${this.sortMode !== 'default' ? 'active' : ''}" data-action="list-sort" data-has-dropdown="1" title="排序方式">${ICONS.sort}</button>
         </div>
       `);
+
+      if (this.isMessagesFolder()) {
+        const q = this.searchQuery.toLowerCase();
+        const items = q
+          ? this.dmConversations.filter((c) => `${c.name} ${c.preview}`.toLowerCase().includes(q))
+          : this.dmConversations;
+
+        if (!items.length) {
+          setHtml(scrollEl, `
+            <div class="to-empty-list">
+              <div>${this.dmConversations.length ? '沒有符合搜尋條件的私訊對話' : '正在同步私訊對話清單…'}</div>
+              <div style="margin-top:10px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+                <button class="to-outline-btn" data-action="list-refresh">重新同步</button>
+                <button class="to-outline-btn" data-action="toggle-raw-dm">切換原版私訊檢視</button>
+              </div>
+            </div>
+          `);
+          return;
+        }
+
+        patchKeyedChildren(scrollEl, items.map((c) => {
+          const isSelected = c.id === this.dmActiveConvId || (!this.dmActiveConvId && c.active);
+          if (this.isGmail()) {
+            return {
+              key: `dm:${c.id}`,
+              html: `
+                <div class="to-mail-row to-gm-row ${c.unread ? 'unread' : ''} ${isSelected ? 'selected' : ''}" data-action="select-dm" data-dm-id="${escapeHtml(c.id)}">
+                  <span class="to-gm-row-icons">
+                    <span class="to-gm-cb">${GM.checkbox}</span>
+                    <span class="to-gm-imp">${GM.important}</span>
+                  </span>
+                  <span class="to-mail-sender">${escapeHtml(c.name)}</span>
+                  <span class="to-gm-snippet"><span class="to-gm-subject">即時訊息</span><span class="to-gm-preview"> - ${escapeHtml(c.preview)}</span></span>
+                  <span class="to-mail-badges"></span>
+                  <span class="to-mail-time">${escapeHtml(c.timeLabel)}</span>
+                </div>
+              `
+            };
+          }
+          return {
+            key: `dm:${c.id}`,
+            html: `
+              <div class="to-mail-row ${c.unread ? 'unread' : ''} ${isSelected ? 'selected' : ''}" data-action="select-dm" data-dm-id="${escapeHtml(c.id)}">
+                <div class="to-mail-chevron">${ICONS.caretRight}</div>
+                <div class="to-mail-content">
+                  <div class="to-mail-top">
+                    <span class="to-mail-sender">${escapeHtml(c.name)}</span>
+                  </div>
+                  <div class="to-mail-mid">
+                    <span class="to-mail-subject">Re: ${escapeHtml(c.name)} 的訊息</span>
+                    <span class="to-mail-time">${escapeHtml(c.timeLabel)}</span>
+                  </div>
+                  <div class="to-mail-preview">${escapeHtml(c.preview)}</div>
+                </div>
+              </div>
+            `
+          };
+        }));
+        return;
+      }
 
       if (this.isSideFolder()) {
         const items = this.getSideItems();
@@ -1648,6 +1881,160 @@
             </div>
           </div>
         `;
+        return;
+      }
+
+      if (this.isMessagesFolder()) {
+        const activeConv = this.dmConversations.find((c) => c.id === this.dmActiveConvId) ||
+          this.dmConversations.find((c) => c.active) || null;
+        const title = this.dmActiveTitle || activeConv?.name || '即時通訊 (私訊)';
+        const isRevealed = !this.settings.blurMedia || this.revealedMediaIds.has(`dm:${this.dmActiveConvId || 'default'}`);
+        const fp = JSON.stringify({
+          mode: 'dm',
+          id: this.dmActiveConvId,
+          title,
+          msgs: this.dmMessages,
+          comp: this.dmHasComposer,
+          rev: isRevealed,
+          files: this.dmPendingFiles
+        });
+        if (this._lastReadingFp === fp) return;
+        this._lastReadingFp = fp;
+
+        const recipient = escapeHtml(this.settings.recipientName || '目前使用者');
+        const dmRevealKey = `dm:${this.dmActiveConvId || 'default'}`;
+        const hasImages = this.dmMessages.some((m) => m.images?.length);
+        const blurClass = isRevealed ? '' : `blurred ${this.settings.hoverPeek ? 'hover-peek' : ''}`;
+
+        const messagesHtml = !this.dmMessages.length ? `
+          <div class="to-sender-card" style="text-align:center;color:var(--to-text-muted);padding:32px 18px">
+            <div>${this.dmActiveConvId ? '尚未讀取到訊息內容（或對話尚未載入）' : '請從左側清單選擇一則私訊對話'}</div>
+            <div style="margin-top:10px;font-size:12px">若 Threads 要求輸入端對端加密 PIN 碼，請先點右上角「原版私訊」解鎖後再返回。</div>
+          </div>
+        ` : this.dmMessages.map((m) => `
+          <div class="to-dm-msg-card ${m.isMine ? 'mine' : 'theirs'}">
+            <div class="to-dm-msg-meta">
+              <span class="to-dm-msg-sender">${m.isMine ? recipient : escapeHtml(title)}</span>
+              ${m.timeLabel ? `<span class="to-dm-msg-time">${escapeHtml(m.timeLabel)}</span>` : ''}
+            </div>
+            ${m.text ? `<div class="to-dm-msg-text">${linkifyText(m.text)}</div>` : ''}
+            ${m.images?.length ? `
+              <div class="to-media-grid" style="margin-top:8px">
+                ${m.images.map((img) => `
+                  <div class="to-media-item ${blurClass}"
+                       data-action="toggle-reveal-media"
+                       data-post-id="${escapeHtml(dmRevealKey)}">
+                    <img src="${escapeHtml(img.src)}" alt="${escapeHtml(img.alt)}" loading="lazy" />
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+        `).join('');
+
+        const attachHtml = this.dmPendingFiles.length
+          ? `<span>${ICONS.clip} 已附加 ${this.dmPendingFiles.length} 個檔案：${escapeHtml(this.dmPendingFiles.join('、'))}（按「傳送」即可送出）</span>`
+          : '';
+
+        // Reuse existing DM card & textarea so background scrapes never interrupt IME typing.
+        const existingCard = pane.querySelector('.to-dm-reading-card');
+        if (existingCard) {
+          const subjEl = existingCard.querySelector('.to-reading-subject');
+          if (subjEl) subjEl.textContent = `Re: ${title}`;
+          const imgBtn = existingCard.querySelector('#to-dm-toggle-img-btn');
+          if (imgBtn) {
+            imgBtn.style.display = hasImages ? '' : 'none';
+            imgBtn.dataset.postId = dmRevealKey;
+            imgBtn.textContent = isRevealed ? '隱藏圖片' : '顯示圖片';
+          }
+          const dmScroll = existingCard.querySelector('.to-dm-scroll');
+          if (dmScroll && setHtml(dmScroll, messagesHtml)) {
+            dmScroll.scrollTop = dmScroll.scrollHeight;
+          }
+          const attachBar = existingCard.querySelector('#to-dm-attach-bar');
+          if (attachBar) {
+            attachBar.style.display = attachHtml ? 'flex' : 'none';
+            setHtml(attachBar, attachHtml);
+          }
+          const inp = existingCard.querySelector('#to-dm-reply-input');
+          const sendBtn = existingCard.querySelector('.to-dm-send-btn');
+          const attachBtn = existingCard.querySelector('.to-dm-attach-btn');
+          if (inp) {
+            inp.disabled = !this.dmHasComposer;
+            inp.placeholder = this.dmHasComposer
+              ? '回覆此郵件…（Enter 傳送、Shift+Enter 換行、Ctrl+V 貼上圖片）'
+              : '請先從左側選擇對話即可回覆…';
+          }
+          if (sendBtn) sendBtn.disabled = !this.dmHasComposer;
+          if (attachBtn) attachBtn.disabled = !this.dmHasComposer;
+          return;
+        }
+
+        pane.classList.remove('empty-wallpaper');
+
+        pane.innerHTML = `
+          <div class="to-reading-card to-dm-reading-card">
+            <div class="to-reading-subject-bar" style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+              <div class="to-reading-subject">Re: ${escapeHtml(title)}</div>
+              <div style="display:flex;gap:6px;flex-shrink:0">
+                <button id="to-dm-toggle-img-btn" class="to-outline-btn" data-action="toggle-reveal-media" data-post-id="${escapeHtml(dmRevealKey)}" style="${hasImages ? '' : 'display:none'}">${isRevealed ? '隱藏圖片' : '顯示圖片'}</button>
+                <button class="to-outline-btn" data-action="list-refresh">重新同步</button>
+                <button class="to-outline-btn" data-action="toggle-raw-dm" title="若需輸入 PIN 或傳送附件可暫時切換">原版私訊</button>
+              </div>
+            </div>
+            <div class="to-reading-scroll to-dm-scroll">${messagesHtml}</div>
+            <div class="to-dm-attach-bar" id="to-dm-attach-bar" style="${attachHtml ? 'display:flex' : 'display:none'}">${attachHtml}</div>
+            <div class="to-dm-composer">
+              <button type="button" class="to-outline-btn to-dm-attach-btn" data-action="attach-dm" title="附加圖片或影片（也支援直接 Ctrl+V 貼上圖片）" ${this.dmHasComposer ? '' : 'disabled'}>${ICONS.clip}<span>圖片</span></button>
+              <textarea id="to-dm-reply-input" class="to-dm-reply-input" rows="2" placeholder="${this.dmHasComposer ? '回覆此郵件…（Enter 傳送、Shift+Enter 換行、Ctrl+V 貼上圖片）' : '請先從左側選擇對話即可回覆…'}" ${this.dmHasComposer ? '' : 'disabled'}>${escapeHtml(this.dmDraft)}</textarea>
+              <button type="button" class="to-outline-btn to-dm-send-btn" data-action="send-dm" ${this.dmHasComposer ? '' : 'disabled'}>傳送</button>
+            </div>
+          </div>
+        `;
+
+        const dmScroll = pane.querySelector('.to-dm-scroll');
+        if (dmScroll) dmScroll.scrollTop = dmScroll.scrollHeight;
+
+        const nextInput = pane.querySelector('#to-dm-reply-input');
+        if (nextInput) {
+          let imeComposing = false;
+          let lastImeEnd = 0;
+          nextInput.addEventListener('compositionstart', () => {
+            imeComposing = true;
+          });
+          nextInput.addEventListener('compositionend', () => {
+            imeComposing = false;
+            lastImeEnd = Date.now();
+          });
+          nextInput.addEventListener('input', () => {
+            this.dmDraft = nextInput.value;
+          });
+          nextInput.addEventListener('paste', (e) => {
+            const files = Array.from(e.clipboardData?.files || []).filter((f) =>
+              f.type.startsWith('image/') || f.type.startsWith('video/')
+            );
+            if (!files.length) return;
+            e.preventDefault();
+            const ok = window.TO_PARSER?.attachDmFiles(files);
+            if (ok) {
+              this.dmPendingFiles = files.map((f, i) => f.name || `剪貼簿圖片_${i + 1}.png`);
+              this._lastReadingFp = '';
+              this.renderReadingPane();
+              this.showToast(`已貼上 ${files.length} 張圖片，按「傳送」即可送出`);
+            } else {
+              this.showToast('貼上圖片失敗，請改點左側「圖片」按鈕上傳');
+            }
+          });
+          nextInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.repeat || imeComposing || e.isComposing || e.keyCode === 229 || (Date.now() - lastImeEnd) < 250) {
+                return;
+              }
+              e.preventDefault();
+              this.handleAction('send-dm', nextInput, e);
+            }
+          });
+        }
         return;
       }
 

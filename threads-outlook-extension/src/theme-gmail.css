@@ -26,6 +26,14 @@ html.to-theme-gmail.to-outlook-active::before {
   background: #f6f8fc !important;
 }
 
+html.to-theme-gmail.to-messages-view #to-outlook-root {
+  background: transparent !important;
+}
+
+html.to-theme-gmail.to-messages-view::before {
+  display: none !important;
+}
+
 /* ---------- palette ---------- */
 html.to-theme-gmail #to-outlook-root {
   --to-bg-app: #f6f8fc;

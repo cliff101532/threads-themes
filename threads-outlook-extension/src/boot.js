@@ -39,7 +39,7 @@
   // don't leave the user staring at a blank overlay forever.
   setTimeout(() => {
     if (!root.classList.contains('to-outlook-active')) {
-      root.classList.remove('to-outlook-boot', 'to-theme-gmail');
+      root.classList.remove('to-outlook-boot', 'to-theme-gmail', 'to-messages-view');
     }
   }, 10000);
 })();

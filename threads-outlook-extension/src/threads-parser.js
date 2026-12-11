@@ -9,6 +9,7 @@
 
   const liveNodeMap = new Map();
   const expandRepliesBtnMap = new Map();
+  const dmConvNodeMap = new Map();
 
   function hashColor(str) {
     let h = 0;
@@ -764,7 +765,331 @@
     return true;
   }
 
+  const DM_UI_NOISE_RE = /^(訊息|私訊|新訊息|搜尋|主要|一般|陌生訊息|要求|已讀|傳送中|傳送|回覆|更多|Messages|New message|Search|Primary|General|Requests|Seen|Sent|Sending|Send|Reply|More|Message\.\.\.|輸入訊息[….]*|發送訊息[….]*|傳送訊息[….]*)$/i;
+  const DM_TIME_LINE_RE = /^(\d{1,2}:\d{2}|(上午|下午)\s*\d{1,2}:\d{2}|(今天|昨天|週[一二三四五六日]).*|(\d{1,2}[月/]\d{1,2}[日]?.*)|\d+\s*[smhdw分小時天週]|剛剛|Just now)$/i;
+
+  function findDmComposer() {
+    const els = Array.from(document.querySelectorAll('[role="textbox"][contenteditable="true"], [contenteditable="true"], textarea'))
+      .filter((el) => !el.closest('#to-outlook-root') && !el.closest('[hidden]'));
+    for (const el of els) {
+      const r = el.getBoundingClientRect();
+      if (r.width >= 100 && r.height >= 16 && r.top > window.innerHeight * 0.45) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function scrapeDmConversations() {
+    dmConvNodeMap.clear();
+    const list = [];
+    const seen = new Set();
+
+    const linkCandidates = Array.from(document.querySelectorAll('a[href*="/messages/"], a[href*="/direct/t/"]'))
+      .filter((a) => {
+        if (a.closest('#to-outlook-root') || a.closest('[hidden]')) return false;
+        const r = a.getBoundingClientRect();
+        return r.width >= 140 && r.height >= 40 && r.height <= 150;
+      });
+
+    let items = linkCandidates;
+    if (!items.length) {
+      items = Array.from(document.querySelectorAll('[role="listitem"], [role="row"], [role="button"]'))
+        .filter((el) => {
+          if (el.closest('#to-outlook-root') || el.closest('[hidden]')) return false;
+          if (el.closest('nav')) return false;
+          const r = el.getBoundingClientRect();
+          if (r.left < 36 || r.left > window.innerWidth * 0.48) return false;
+          if (r.width < 160 || r.width > 480 || r.height < 48 || r.height > 130) return false;
+          if (!el.querySelector('img')) return false;
+          const lines = textLinesOf(el);
+          return lines.length >= 1 && lines.length <= 6 && !DM_UI_NOISE_RE.test(lines[0]);
+        });
+      // Drop nested duplicates
+      items = items.filter((el) => !items.some((other) => other !== el && other.contains(el)));
+    }
+
+    items.forEach((el, idx) => {
+      const href = el.getAttribute('href') || el.querySelector('a[href*="/messages/"], a[href*="/direct/t/"]')?.getAttribute('href') || '';
+      const idMatch = href.match(/\/(?:messages|direct\/t)\/([^/?#]+)/);
+      const lines = textLinesOf(el).filter((l) => l !== '·' && l !== '•');
+      const name = lines[0] || `聯絡人 ${idx + 1}`;
+      if (DM_UI_NOISE_RE.test(name)) return;
+
+      const id = idMatch?.[1] || `dm-${idx}-${name.slice(0, 24).replace(/\W+/g, '')}`;
+      if (seen.has(id)) return;
+      seen.add(id);
+
+      let timeLabel = '';
+      const rest = lines.slice(1).filter((l) => {
+        if (!timeLabel && DM_TIME_LINE_RE.test(l)) {
+          timeLabel = l;
+          return false;
+        }
+        return true;
+      });
+      const preview = rest.join(' · ') || '點擊檢視私訊內容';
+      const avatarUrl = el.querySelector('img')?.src || '';
+      const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      const firstTextEl = el.querySelector('span, div');
+      const fw = firstTextEl ? Number(getComputedStyle(firstTextEl).fontWeight) || 400 : 400;
+      const unread = aria.includes('unread') || aria.includes('未讀') || fw >= 650;
+      const active = Boolean(
+        (href && location.pathname.startsWith(href.split('?')[0])) ||
+        el.getAttribute('aria-current') === 'page' ||
+        el.getAttribute('aria-selected') === 'true'
+      );
+
+      dmConvNodeMap.set(id, el);
+      list.push({
+        id,
+        name,
+        email: `${name.replace(/\s+/g, '.').toLowerCase()}@threads.dm`,
+        avatarLetter: (name[0] || 'D').toUpperCase(),
+        avatarColor: hashColor(name),
+        avatarUrl,
+        preview: preview.slice(0, 120),
+        timeLabel: timeLabel || '',
+        unread,
+        active
+      });
+    });
+
+    return list;
+  }
+
+  function scrapeMessagesPage() {
+    const conversations = scrapeDmConversations();
+    const activeConv = conversations.find((c) => c.active) || null;
+    const composer = findDmComposer();
+
+    let pane = null;
+    if (composer) {
+      let cur = composer.parentElement;
+      while (cur && cur !== document.body) {
+        const r = cur.getBoundingClientRect();
+        if (r.width >= 300 && r.height >= 300 && r.left >= 180) {
+          // Stop before swallowing the conversation list
+          const hasManyConvs = conversations.length >= 2 &&
+            conversations.filter((c) => {
+              const node = dmConvNodeMap.get(c.id);
+              return node && cur.contains(node);
+            }).length >= 2;
+          if (hasManyConvs) break;
+          pane = cur;
+        }
+        cur = cur.parentElement;
+      }
+    }
+
+    let activeTitle = activeConv?.name || '';
+    const messages = [];
+
+    if (pane) {
+      const paneRect = pane.getBoundingClientRect();
+      const compRect = composer ? composer.getBoundingClientRect() : { top: paneRect.bottom };
+      const headerBottom = paneRect.top + 68;
+
+      if (!activeTitle) {
+        const headerEls = Array.from(pane.querySelectorAll('h1, h2, h3, [role="heading"], a[href^="/@"], span'))
+          .filter((el) => {
+            if (el.childElementCount > 1) return false;
+            const r = el.getBoundingClientRect();
+            return r.top >= paneRect.top && r.bottom <= headerBottom + 24 && r.width > 10;
+          });
+        const found = headerEls.find((el) => {
+          const t = (el.textContent || '').trim();
+          return t && t.length <= 40 && !DM_UI_NOISE_RE.test(t);
+        });
+        if (found) activeTitle = (found.textContent || '').trim();
+      }
+
+      const rawBlocks = Array.from(pane.querySelectorAll('[role="row"], [dir="auto"]'))
+        .filter((el) => {
+          if (composer && (el === composer || composer.contains(el) || el.contains(composer))) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 8 || r.height < 12) return false;
+          if (r.top < headerBottom - 6 || r.bottom > compRect.top + 4) return false;
+          return true;
+        });
+
+      // Keep leaf-ish blocks without double-counting nested [dir="auto"] inside [role="row"]
+      const leafBlocks = rawBlocks.filter((el) => {
+        if (el.getAttribute('role') === 'row') {
+          return !el.querySelector('[dir="auto"]');
+        }
+        return !rawBlocks.some((other) => other !== el && el.contains(other));
+      });
+
+      let currentTime = '';
+      const seenMsgKeys = new Set();
+      leafBlocks.forEach((el, idx) => {
+        const text = (el.innerText || el.textContent || '').trim();
+        const imgs = Array.from(el.querySelectorAll('img'))
+          .filter((im) => {
+            const ir = im.getBoundingClientRect();
+            return im.src && (ir.width >= 48 || ir.height >= 48);
+          })
+          .map((im) => ({ src: im.src, alt: im.alt || '' }));
+
+        if (!text && !imgs.length) return;
+        if (text && DM_UI_NOISE_RE.test(text) && !imgs.length) return;
+        const r = el.getBoundingClientRect();
+        const centerX = (r.left + r.right) / 2;
+        const paneCenterX = paneRect.left + paneRect.width / 2;
+        const isCentered = Math.abs(centerX - paneCenterX) < paneRect.width * 0.2;
+
+        if (text && DM_TIME_LINE_RE.test(text) && !imgs.length && text.length <= 28) {
+          if (isCentered && !/^\d+\s*[smhdw分小時天週]$/.test(text)) {
+            currentTime = text;
+          }
+          return;
+        }
+        if (text === activeTitle && !imgs.length) return;
+
+        const isMine = centerX > paneRect.left + paneRect.width * 0.52;
+        const key = `${idx}:${Math.round(r.top)}:${text.slice(0, 40)}`;
+        if (seenMsgKeys.has(key)) return;
+        seenMsgKeys.add(key);
+
+        messages.push({
+          id: `dm-msg-${idx}`,
+          text,
+          images: imgs,
+          isMine,
+          timeLabel: currentTime
+        });
+      });
+    }
+
+    return {
+      mode: 'messages',
+      conversations,
+      activeConvId: activeConv?.id || (activeTitle ? `active:${activeTitle}` : ''),
+      activeTitle,
+      messages,
+      hasComposer: Boolean(composer)
+    };
+  }
+
+  function openDmConversation(convId) {
+    const el = dmConvNodeMap.get(convId);
+    if (!el || !document.contains(el)) return false;
+    el.click();
+    return true;
+  }
+
+  function findDmFileInput() {
+    const composer = findDmComposer();
+    if (!composer) return null;
+    let cur = composer.parentElement;
+    for (let i = 0; i < 6 && cur && cur !== document.body; i++) {
+      const inp = Array.from(cur.querySelectorAll('input[type="file"]'))
+        .find((el) => !el.closest('#to-outlook-root'));
+      if (inp) return inp;
+      cur = cur.parentElement;
+    }
+    const all = Array.from(document.querySelectorAll('input[type="file"]'))
+      .filter((el) => !el.closest('#to-outlook-root'));
+    return all[all.length - 1] || null;
+  }
+
+  function triggerDmFilePicker(onPicked) {
+    const nativeInput = findDmFileInput();
+    if (nativeInput) {
+      const handler = () => {
+        const names = Array.from(nativeInput.files || []).map((f) => f.name).filter(Boolean);
+        if (names.length && typeof onPicked === 'function') {
+          onPicked(names);
+        }
+      };
+      nativeInput.addEventListener('change', handler, { once: true });
+      nativeInput.click();
+      return { ok: true, mode: 'input' };
+    }
+
+    const composer = findDmComposer();
+    if (composer) {
+      const scope = composer.closest('form') || composer.parentElement?.parentElement?.parentElement || document.body;
+      const attachBtn = Array.from(scope.querySelectorAll('button, [role="button"]')).find((b) => {
+        if (b.closest('#to-outlook-root')) return false;
+        const lbl = getSvgActionLabel(b);
+        return /(photo|video|image|media|attach|圖片|相片|影片|附件|媒體)/i.test(lbl);
+      });
+      if (attachBtn) {
+        attachBtn.click();
+        return { ok: true, mode: 'button' };
+      }
+    }
+    return { ok: false };
+  }
+
+  function attachDmFiles(files) {
+    const fileList = Array.from(files || []);
+    if (!fileList.length) return false;
+    const nativeInput = findDmFileInput();
+    if (!nativeInput) return false;
+    try {
+      const dt = new DataTransfer();
+      for (const f of fileList) dt.items.add(f);
+      nativeInput.files = dt.files;
+      nativeInput.dispatchEvent(new Event('input', { bubbles: true }));
+      nativeInput.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function sendDmMessage(text, opts = {}) {
+    const clean = String(text || '').trim();
+    const allowEmpty = Boolean(opts.allowEmpty);
+    if (!clean && !allowEmpty) return false;
+    const composer = findDmComposer();
+    if (!composer) return false;
+
+    composer.focus();
+    if (clean) {
+      if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+        composer.value = clean;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        try {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(composer);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand('insertText', false, clean);
+        } catch (_) {
+          composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: clean }));
+        }
+      }
+    }
+
+    setTimeout(() => {
+      composer.focus();
+      const scope = composer.closest('form') || composer.parentElement?.parentElement?.parentElement || document.body;
+      const sendBtn = Array.from(scope.querySelectorAll('button, [role="button"]')).find((b) => {
+        if (b.closest('#to-outlook-root')) return false;
+        const lbl = getSvgActionLabel(b);
+        const txt = (b.innerText || b.textContent || '').trim();
+        return /^(Send|傳送|送出)$/i.test(lbl) || /^(Send|傳送|送出)$/i.test(txt);
+      });
+      if (sendBtn) {
+        sendBtn.click();
+      } else {
+        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      }
+    }, clean ? 90 : 140);
+
+    return true;
+  }
+
   function scrapePage() {
+    if (isMessagesPage()) {
+      return scrapeMessagesPage();
+    }
     const sidebar = scrapeSidebar();
     const containers = getTopLevelContainers().filter(
       (c) => !sidebar.roots.some((r) => r.contains(c))
@@ -995,6 +1320,39 @@
     return true;
   }
 
+  function isMessagesPage() {
+    if (!/^https?:$/i.test(location.protocol)) return false;
+    return /^\/(messages|direct)(\/|$)/i.test(location.pathname);
+  }
+
+  function navigateToMessages() {
+    const links = Array.from(document.querySelectorAll('a[href^="/messages"], a[href^="/direct"]'))
+      .filter((a) => !a.closest('#to-outlook-root'));
+    const navLink = links.find((a) => a.closest('nav, [role="navigation"], header')) || links[0];
+    if (navLink) {
+      navLink.click();
+      return true;
+    }
+
+    const candidates = Array.from(document.querySelectorAll('nav a, nav button, nav [role="button"], [role="navigation"] a, [role="navigation"] button, [role="navigation"] [role="button"]'))
+      .filter((el) => !el.closest('#to-outlook-root'));
+    const dmBtn = candidates.find((el) => {
+      const txt = (el.innerText || el.textContent || '').trim();
+      const lbl = getSvgActionLabel(el);
+      return /^(Messages|Direct|訊息|私訊|聊天室)$/i.test(txt) || /^(Messages|Direct|訊息|私訊|聊天室)$/i.test(lbl);
+    });
+    if (dmBtn) {
+      dmBtn.click();
+      return true;
+    }
+
+    if (/^https?:$/i.test(location.protocol)) {
+      location.href = '/messages';
+      return true;
+    }
+    return false;
+  }
+
   window.TO_PARSER = {
     scrapePage,
     triggerAction,
@@ -1003,11 +1361,17 @@
     navigateToPostDetail,
     navigateBackToFeed,
     navigateToHomeFeed,
+    navigateToMessages,
     isOnHomeFeed,
+    isMessagesPage,
     triggerFeedScrollLoad,
     triggerNativeCreate,
     getPostDetailIdFromUrl,
     openSidebarItem,
-    followSidebarSuggestion
+    followSidebarSuggestion,
+    openDmConversation,
+    sendDmMessage,
+    triggerDmFilePicker,
+    attachDmFiles
   };
 })();
