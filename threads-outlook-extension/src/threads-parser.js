@@ -1360,7 +1360,11 @@
   }
 
   function navigateToPostDetail(post) {
-    const container = liveNodeMap.get(post.id);
+    // Multi-column home: clicking the post opens it inside its column and the URL
+    // stays "/", so the detail page (and its replies) is never scraped (#2).
+    // Load the detail page instead.
+    const inColumns = isOnHomeFeed() && getFeedColumns().length > 1;
+    const container = inColumns ? null : liveNodeMap.get(post.id);
     if (container && document.contains(container)) {
       const timeLink = Array.from(container.querySelectorAll('a[href*="/post/"]'))
         .find((a) => isOwnedBy(a, container) && a.querySelector('time'));
