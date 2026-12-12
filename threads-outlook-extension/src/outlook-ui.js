@@ -366,8 +366,11 @@
 
     handleKeydown(e) {
       if (!this.root) return;
-      const inInput = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) ||
-        Boolean(document.activeElement?.isContentEditable);
+      const activeEl = document.activeElement;
+      // Only our own contenteditable counts: Threads' detail page focuses its
+      // (hidden) reply box, which would otherwise swallow every shortcut.
+      const inInput = ['INPUT', 'TEXTAREA'].includes(activeEl?.tagName) ||
+        Boolean(activeEl?.isContentEditable && this.root.contains(activeEl));
 
       if (e.key === 'Escape') {
         if (document.fullscreenElement) return;
@@ -406,6 +409,9 @@
       }
 
       if (inInput) return;
+
+      // Mail shortcuts act on feed posts; the DM folder has none of its own.
+      if (this.isMessagesFolder()) return;
 
       if (e.key === 'ArrowDown' || e.key === 'j') {
         e.preventDefault();
